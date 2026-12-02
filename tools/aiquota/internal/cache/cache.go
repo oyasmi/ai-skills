@@ -8,6 +8,8 @@
 package cache
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"os"
@@ -24,7 +26,7 @@ import (
 // not translate 1:1 into upstream requests, or the server may flag it as abuse.
 const MinInterval = 10 * time.Second
 
-// Cache stores one entry per provider ID under Dir.
+// Cache stores one entry per provider key under Dir.
 type Cache struct {
 	dir string
 }
@@ -50,28 +52,29 @@ func DefaultDir() string {
 }
 
 type entry struct {
-	FetchedAt time.Time      `json:"fetched_at"`
-	Snapshot  quota.Snapshot `json:"snapshot"`
+	FetchedAt     time.Time      `json:"fetched_at"`
+	CooldownUntil *time.Time     `json:"cooldown_until,omitempty"`
+	Snapshot      quota.Snapshot `json:"snapshot"`
 }
 
-// Fetch returns id's snapshot, calling `fresh` only when force is set, or the
-// last upstream query for id is missing or older than MinInterval; otherwise
-// it returns the cached snapshot unchanged. The read-decide-write cycle holds
-// an exclusive flock on id's cache file, so this also serializes concurrent
-// aiquota processes racing for the same provider. Any cache I/O failure
-// (unwritable dir, corrupt file, ...) falls back to calling `fresh` directly
-// rather than blocking the query.
+// Fetch returns key's snapshot, calling `fresh` only when:
+//   - No active server-imposed 429 cooldown (`CooldownUntil`) is in effect
+//     (cooldowns are respected even when `force` is true, matching QuotaList);
+//   - And either `force` is set, the cached entry is missing/expired past
+//     MinInterval, or any cached window has crossed its ResetAt timestamp.
 //
-// A StateError snapshot is never written to the cache: a transient upstream
-// hiccup (network blip, 429) must not pin every caller to the same failure
-// for the rest of MinInterval, since retrying is exactly what callers (often
-// an agent loop) want to be able to do.
-func (c *Cache) Fetch(id string, force bool, fresh func() quota.Snapshot) quota.Snapshot {
+// The read-decide-write cycle holds an exclusive flock on the cache file, so
+// concurrent aiquota processes racing for the same provider are serialized.
+//
+// A non-cooldown StateError snapshot is never written to the cache: a transient
+// upstream hiccup (network blip, 5xx) must not pin every caller to the same
+// failure for the rest of MinInterval.
+func (c *Cache) Fetch(key string, force bool, fresh func() quota.Snapshot) quota.Snapshot {
 	if err := os.MkdirAll(c.dir, 0o700); err != nil {
 		return fresh()
 	}
 
-	f, err := os.OpenFile(c.path(id), os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(c.path(key), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return fresh()
 	}
@@ -82,28 +85,54 @@ func (c *Cache) Fetch(id string, force bool, fresh func() quota.Snapshot) quota.
 	}
 	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 
+	now := time.Now()
 	var e entry
 	if data, err := io.ReadAll(f); err == nil && len(data) > 0 {
 		_ = json.Unmarshal(data, &e)
 	}
 
-	if !force && !e.FetchedAt.IsZero() && time.Since(e.FetchedAt) < MinInterval {
+	// Respect server-imposed 429 Retry-After cooldown even on --refresh.
+	if e.CooldownUntil != nil && e.CooldownUntil.After(now) {
+		return e.Snapshot
+	}
+
+	if !force && !e.FetchedAt.IsZero() && now.Sub(e.FetchedAt) < MinInterval && !crossedReset(e.Snapshot, now) {
 		return e.Snapshot
 	}
 
 	snap := fresh()
 	if snap.State == quota.StateError {
+		if snap.RetryAfter != nil && snap.RetryAfter.After(now) {
+			until := *snap.RetryAfter
+			writeEntry(f, entry{FetchedAt: now, CooldownUntil: &until, Snapshot: snap})
+		}
 		return snap
 	}
-	e = entry{FetchedAt: time.Now(), Snapshot: snap}
-	if data, err := json.Marshal(e); err == nil {
-		if _, err := f.Seek(0, 0); err == nil {
-			if err := f.Truncate(0); err == nil {
-				_, _ = f.Write(data)
-			}
+	writeEntry(f, entry{FetchedAt: now, Snapshot: snap})
+	return snap
+}
+
+func crossedReset(snap quota.Snapshot, now time.Time) bool {
+	for _, w := range snap.Windows {
+		if w.ResetAt != nil && !w.ResetAt.After(now) {
+			return true
 		}
 	}
-	return snap
+	return false
+}
+
+func writeEntry(f *os.File, e entry) {
+	data, err := json.Marshal(e)
+	if err != nil {
+		return
+	}
+	if _, err := f.Seek(0, 0); err != nil {
+		return
+	}
+	if err := f.Truncate(0); err != nil {
+		return
+	}
+	_, _ = f.Write(data)
 }
 
 func (c *Cache) path(id string) string {
@@ -111,12 +140,17 @@ func (c *Cache) path(id string) string {
 }
 
 // safeName replaces path separators in provider IDs like "custom:my-id" so
-// they can't escape the cache dir or collide with it as a literal name.
+// they can't escape the cache dir or collide with it as a literal name. Very
+// long composite keys are hashed to keep filenames short and safe.
 func safeName(id string) string {
+	if len(id) > 96 {
+		sum := sha256.Sum256([]byte(id))
+		return "k_" + hex.EncodeToString(sum[:16])
+	}
 	out := make([]rune, 0, len(id))
 	for _, r := range id {
 		switch r {
-		case '/', '\\', ':':
+		case '/', '\\', ':', '|', ' ':
 			out = append(out, '_')
 		default:
 			out = append(out, r)

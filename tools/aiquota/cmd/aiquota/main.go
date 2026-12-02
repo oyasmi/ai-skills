@@ -1,7 +1,8 @@
 // Command aiquota is a read-only CLI for the AI subscription quota numbers
-// QuotaList (the macOS menu-bar app) shows: Claude, Codex, z.ai and any
-// configured custom provider. It reads QuotaList's config file so the two
-// tools share one source of truth, and never writes to it.
+// QuotaList (the macOS menu-bar app) shows: Claude, Codex (multi-account),
+// Antigravity, Gemini, Cursor, z.ai and any configured custom provider. It
+// reads QuotaList's config file so the two tools share one source of truth,
+// and never writes to it.
 package main
 
 import (
@@ -42,7 +43,7 @@ func run(args []string, stdout, stderr *os.File) int {
 	fs.StringVar(&configPath, "c", "", "同 -config")
 
 	var providerFilter string
-	fs.StringVar(&providerFilter, "provider", "", "只查询指定渠道，逗号分隔，如 claude,codex")
+	fs.StringVar(&providerFilter, "provider", "", "只查询指定渠道（品牌 ID 或实例 ID），逗号分隔，如 claude,codex,gemini")
 	fs.StringVar(&providerFilter, "p", "", "同 -provider")
 
 	var timeout time.Duration
@@ -118,6 +119,9 @@ func run(args []string, stdout, stderr *os.File) int {
 	return 0
 }
 
+// filterProviders matches either an exact instance ID (e.g. "codex:work",
+// "custom:my-gw") or a brand ID (e.g. "codex" matches every enabled Codex
+// profile).
 func filterProviders(list []quota.Provider, ids []string) []quota.Provider {
 	want := make(map[string]bool, len(ids))
 	for _, id := range ids {
@@ -127,7 +131,7 @@ func filterProviders(list []quota.Provider, ids []string) []quota.Provider {
 	}
 	var out []quota.Provider
 	for _, p := range list {
-		if want[p.ID()] {
+		if want[p.ID()] || want[p.BrandID()] {
 			out = append(out, p)
 		}
 	}
@@ -135,7 +139,7 @@ func filterProviders(list []quota.Provider, ids []string) []quota.Provider {
 }
 
 func printHelp(w *os.File) {
-	fmt.Fprint(w, `aiquota — 查看 AI 订阅额度剩余/使用情况（Claude / Codex / z.ai / 自定义渠道）
+	fmt.Fprint(w, `aiquota — 查看 AI 订阅额度剩余/使用情况（Claude / Codex / Antigravity / Gemini / Cursor / z.ai / 自定义渠道）
 
 用法:
   aiquota [flags]
@@ -151,9 +155,9 @@ Flags:
   -n, -no-color
         禁用文本输出的颜色
   -p, -provider string
-        只查询指定渠道，逗号分隔，如 claude,codex
+        只查询指定渠道（支持品牌 ID 如 codex 或实例 ID 如 codex:work），逗号分隔
   -r, -refresh
-        跳过本地节流缓存，强制向上游重新查询
+        跳过本地节流缓存，强制向上游重新查询（仍遵守服务端 429 冷却）
   -t, -timeout duration
         所有渠道并发请求共用的总体超时上限 (default 15s)
   -v, -version

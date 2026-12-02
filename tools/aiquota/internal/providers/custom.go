@@ -2,6 +2,7 @@ package providers
 
 import (
 	"context"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -27,7 +28,8 @@ func NewCustom(cfg config.CustomProvider, appCfg config.Config) *Custom {
 	}
 }
 
-func (p *Custom) ID() string { return "custom:" + p.cfg.ID }
+func (p *Custom) ID() string      { return "custom:" + p.cfg.ID }
+func (p *Custom) BrandID() string { return "custom:" + p.cfg.ID }
 
 func (p *Custom) Name() string {
 	if p.cfg.DisplayName != "" {
@@ -61,9 +63,26 @@ func (p *Custom) Fetch(ctx context.Context) quota.Snapshot {
 	switch res.Kind {
 	case httpjson.KindTransport:
 		return quota.Fail(p.ID(), p.Name(), quota.StateError, "网络请求失败")
-	case httpjson.KindStatus, httpjson.KindNotJSON:
+	case httpjson.KindTooLarge:
+		return quota.Fail(p.ID(), p.Name(), quota.StateError, "接口响应过大")
+	case httpjson.KindNotJSON:
 		return quota.Fail(p.ID(), p.Name(), quota.StateError, "接口返回异常")
+	case httpjson.KindStatus:
+		switch res.StatusCode {
+		case 401, 403:
+			return quota.Fail(p.ID(), p.Name(), quota.StateError, "鉴权失败，请检查 Authorization 头")
+		case 429:
+			snap := quota.Fail(p.ID(), p.Name(), quota.StateError, "请求过于频繁，稍后再试")
+			if res.RetryAfter != nil {
+				snap.RetryAfter = res.RetryAfter
+			}
+			return snap
+		default:
+			return quota.Fail(p.ID(), p.Name(), quota.StateError, "接口返回异常")
+		}
 	}
+
+	account := customAccountName(res.Body, p.cfg)
 
 	var windows []quota.Window
 	for _, m := range p.cfg.Windows {
@@ -72,17 +91,55 @@ func (p *Custom) Fetch(ctx context.Context) quota.Snapshot {
 		}
 	}
 	if len(windows) > 0 {
-		return quota.Snapshot{ID: p.ID(), Name: p.Name(), State: quota.StateOK, Windows: windows, FetchedAt: time.Now()}
+		return quota.Snapshot{
+			ID: p.ID(), BrandID: p.BrandID(), Name: p.Name(), Account: account,
+			State: quota.StateOK, Windows: windows, FetchedAt: time.Now(),
+		}
 	}
 
 	if p.cfg.DetectEnabled() {
 		if detected, ok := jsonpath.DetectUsage(res.Body); ok {
 			w := quota.NewWindow("usage", "用量", detected.UsedPercent, detected.ResetAt)
-			return quota.Snapshot{ID: p.ID(), Name: p.Name(), State: quota.StateOK, Windows: []quota.Window{w}, FetchedAt: time.Now()}
+			return quota.Snapshot{
+				ID: p.ID(), BrandID: p.BrandID(), Name: p.Name(), Account: account,
+				State: quota.StateOK, Windows: []quota.Window{w}, FetchedAt: time.Now(),
+			}
 		}
 	}
 
 	return quota.Fail(p.ID(), p.Name(), quota.StateError, "未识别到额度字段，可在配置文件中指定字段路径")
+}
+
+func customAccountName(body any, cfg config.CustomProvider) string {
+	if root, ok := body.(map[string]any); ok {
+		scopes := []map[string]any{root}
+		for _, sub := range []string{"data", "user", "account"} {
+			if m, ok := root[sub].(map[string]any); ok {
+				scopes = append(scopes, m)
+			}
+		}
+		for _, s := range scopes {
+			for _, key := range []string{"email", "account", "userName", "username", "user_name"} {
+				if val, ok := stringField(s, key); ok {
+					if trimmed := strings.TrimSpace(val); trimmed != "" {
+						return trimmed
+					}
+				}
+			}
+		}
+	}
+	for k, v := range cfg.Headers {
+		lower := strings.ToLower(k)
+		if lower == "authorization" || lower == "x-api-key" || lower == "api-key" {
+			if masked := quota.MaskCredential(v); masked != "" {
+				return masked
+			}
+		}
+	}
+	if u, err := url.Parse(cfg.URL); err == nil {
+		return u.Hostname()
+	}
+	return ""
 }
 
 func hasContentType(headers map[string]string) bool {

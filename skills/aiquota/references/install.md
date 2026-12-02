@@ -64,4 +64,4 @@ go build -o ./bin/aiquota ./cmd/aiquota
 
 ## 配置
 
-`aiquota` 和桌面应用 QuotaList 共用同一份配置文件 `~/.config/quota-list/config.json`，只读不写——渠道开关、z.ai token、自定义渠道都在这里配置。未装过 QuotaList 时使用出厂默认值（Claude/Codex 默认开启），Claude/Codex 走各自 CLI 的本地登录信息即可。
+`aiquota` 和桌面应用 QuotaList 共用同一份配置文件 `~/.config/quota-list/config.json`，只读不写、不访问系统钥匙链——渠道开关（Claude / Codex 多账号 / Antigravity / Gemini / Cursor / z.ai / 自定义渠道）都在这里配置。未装过 QuotaList 时使用出厂默认值（Claude/Codex 默认开启），Claude/Codex 走各自 CLI 的本地登录信息即可；如需查询本机 Cursor 登录态，还需系统已安装 `sqlite3` 命令行工具。

@@ -1,9 +1,13 @@
 package providers
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/oyasmi/ai-skills/tools/aiquota/internal/config"
+	"github.com/oyasmi/ai-skills/tools/aiquota/internal/quota"
 )
 
 func TestCustomWindowBalanceStyle(t *testing.T) {
@@ -26,7 +30,6 @@ func TestCustomWindowBalanceStyle(t *testing.T) {
 }
 
 func TestCustomWindowBalanceStyleClampsOutOfRange(t *testing.T) {
-	// remaining > total (e.g. a refund) must not produce a negative used_percent.
 	body := map[string]any{"remaining": float64(25), "total": float64(20)}
 	m := config.WindowMapping{Label: "余额", RemainingPath: "remaining", TotalPath: "total"}
 	w := customWindow(m, body)
@@ -56,5 +59,44 @@ func TestCustomWindowNoMatchingFields(t *testing.T) {
 func TestWindowKeyForLowercasesAndReplacesSpaces(t *testing.T) {
 	if got := windowKeyFor("My Window"); got != "custom_my_window" {
 		t.Errorf("windowKeyFor = %q, want custom_my_window", got)
+	}
+}
+
+func TestCustomFetchAccountAndAuthErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok":
+			w.Write([]byte(`{"user":{"email":"gw@example.com"},"usage":{"percent_used":18}}`))
+		case "/401":
+			w.WriteHeader(http.StatusUnauthorized)
+		case "/429":
+			w.Header().Set("Retry-After", "45")
+			w.WriteHeader(http.StatusTooManyRequests)
+		}
+	}))
+	defer srv.Close()
+
+	cp := config.CustomProvider{
+		ID:          "gw",
+		DisplayName: "中转站",
+		URL:         srv.URL + "/ok",
+		Headers:     map[string]string{"Authorization": "Bearer sk-1234567890"},
+	}
+	p := NewCustom(cp, config.Default())
+	snap := p.Fetch(context.Background())
+	if snap.State != quota.StateOK || snap.Account != "gw@example.com" || len(snap.Windows) != 1 {
+		t.Fatalf("unexpected custom snapshot: %+v", snap)
+	}
+
+	cp.URL = srv.URL + "/401"
+	p401 := NewCustom(cp, config.Default())
+	if s := p401.Fetch(context.Background()); s.State != quota.StateError || s.Error != "鉴权失败，请检查 Authorization 头" {
+		t.Fatalf("expected 401 message, got %+v", s)
+	}
+
+	cp.URL = srv.URL + "/429"
+	p429 := NewCustom(cp, config.Default())
+	if s := p429.Fetch(context.Background()); s.State != quota.StateError || s.RetryAfter == nil {
+		t.Fatalf("expected 429 retry-after, got %+v", s)
 	}
 }

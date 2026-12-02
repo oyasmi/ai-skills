@@ -6,6 +6,7 @@
 package jsonpath
 
 import (
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -49,17 +50,22 @@ func tokens(path string) []string {
 }
 
 // Number coerces a decoded JSON value (float64 from encoding/json, or a
-// numeric-looking string with optional "%") to a float64.
+// numeric-looking string with optional "%") to a finite float64.
 func Number(v any) (float64, bool) {
 	switch n := v.(type) {
 	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) {
+			return 0, false
+		}
 		return n, true
 	case int:
+		return float64(n), true
+	case int64:
 		return float64(n), true
 	case string:
 		s := strings.Trim(strings.TrimSpace(n), "% ")
 		f, err := strconv.ParseFloat(s, 64)
-		if err != nil {
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 			return 0, false
 		}
 		return f, true
@@ -75,13 +81,18 @@ func Date(v any) (time.Time, bool) {
 	}
 	switch n := v.(type) {
 	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) {
+			return time.Time{}, false
+		}
 		return epoch(n), true
+	case int64:
+		return epoch(float64(n)), true
 	case string:
 		s := strings.TrimSpace(n)
 		if s == "" {
 			return time.Time{}, false
 		}
-		if f, err := strconv.ParseFloat(s, 64); err == nil {
+		if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 			return epoch(f), true
 		}
 		for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
@@ -109,23 +120,69 @@ type Detected struct {
 	ResetAt     *time.Time
 }
 
-// DetectUsage flattens `root` into dotted paths and scores each 0–100
-// numeric leaf by how much its key looks like a usage field. Returns false
-// when nothing plausible is found.
-func DetectUsage(root any) (Detected, bool) {
-	flat := flatten(root, "")
+const (
+	maxDetectionDepth = 32
+	maxDetectionNodes = 10_000
+)
 
-	type scored struct {
+type detectAcc struct {
+	hasBest bool
+	best    struct {
 		score int
 		value float64
 	}
-	var best *scored
-	for _, kv := range flat {
-		n, ok := Number(kv.value)
-		if !ok || n < 0 || n > 100 {
-			continue
+	reset   *time.Time
+	visited int
+}
+
+// DetectUsage performs a single-pass bounded traversal of `root` and scores
+// each 0–100 numeric leaf by how much its key looks like a usage field.
+// Returns false when nothing plausible is found.
+func DetectUsage(root any) (Detected, bool) {
+	var acc detectAcc
+	visitDetect(root, "", 0, &acc)
+	if !acc.hasBest {
+		return Detected{}, false
+	}
+	return Detected{UsedPercent: acc.best.value, ResetAt: acc.reset}, true
+}
+
+func visitDetect(v any, prefix string, depth int, acc *detectAcc) {
+	if depth > maxDetectionDepth || acc.visited >= maxDetectionNodes {
+		return
+	}
+	acc.visited++
+
+	switch t := v.(type) {
+	case map[string]any:
+		for k, val := range t {
+			if acc.visited >= maxDetectionNodes {
+				break
+			}
+			p := k
+			if prefix != "" {
+				p = prefix + "." + k
+			}
+			visitDetect(val, p, depth+1, acc)
 		}
-		key := strings.ToLower(kv.path)
+		return
+	case []any:
+		for i, val := range t {
+			if acc.visited >= maxDetectionNodes {
+				break
+			}
+			visitDetect(val, prefix+"["+strconv.Itoa(i)+"]", depth+1, acc)
+		}
+		return
+	}
+
+	key := strings.ToLower(prefix)
+	if acc.reset == nil && strings.Contains(key, "reset") {
+		if t, ok := Date(v); ok {
+			acc.reset = &t
+		}
+	}
+	if n, ok := Number(v); ok && n >= 0 && n <= 100 {
 		score := 0
 		if containsAny(key, "percent", "usage", "used") {
 			score += 3
@@ -139,28 +196,12 @@ func DetectUsage(root any) (Detected, bool) {
 		if containsAny(key, "weekly", "7d") {
 			score += 1
 		}
-		if score == 0 {
-			continue
-		}
-		if best == nil || score > best.score {
-			best = &scored{score: score, value: n}
-		}
-	}
-	if best == nil {
-		return Detected{}, false
-	}
-
-	var reset *time.Time
-	for _, kv := range flat {
-		if !strings.Contains(strings.ToLower(kv.path), "reset") {
-			continue
-		}
-		if t, ok := Date(kv.value); ok {
-			reset = &t
-			break
+		if score > 0 && (!acc.hasBest || score > acc.best.score) {
+			acc.hasBest = true
+			acc.best.score = score
+			acc.best.value = n
 		}
 	}
-	return Detected{UsedPercent: best.value, ResetAt: reset}, true
 }
 
 func containsAny(s string, subs ...string) bool {
@@ -170,33 +211,4 @@ func containsAny(s string, subs ...string) bool {
 		}
 	}
 	return false
-}
-
-type pathValue struct {
-	path  string
-	value any
-}
-
-func flatten(v any, prefix string) []pathValue {
-	switch t := v.(type) {
-	case map[string]any:
-		out := make([]pathValue, 0, len(t))
-		for k, val := range t {
-			p := k
-			if prefix != "" {
-				p = prefix + "." + k
-			}
-			out = append(out, flatten(val, p)...)
-		}
-		return out
-	case []any:
-		out := make([]pathValue, 0, len(t))
-		for i, val := range t {
-			p := prefix + "[" + strconv.Itoa(i) + "]"
-			out = append(out, flatten(val, p)...)
-		}
-		return out
-	default:
-		return []pathValue{{path: prefix, value: v}}
-	}
 }

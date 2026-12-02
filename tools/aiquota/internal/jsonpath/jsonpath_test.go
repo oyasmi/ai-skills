@@ -82,3 +82,13 @@ func TestDetectUsageNoneFound(t *testing.T) {
 		t.Fatal("expected no detection")
 	}
 }
+
+func TestDetectUsageBoundedDepth(t *testing.T) {
+	var root any = map[string]any{"percent_used": float64(50)}
+	for i := 0; i < 40; i++ {
+		root = map[string]any{"nested": root}
+	}
+	if _, ok := DetectUsage(root); ok {
+		t.Fatal("expected deeply nested (>32) key to be skipped by bounded traversal")
+	}
+}

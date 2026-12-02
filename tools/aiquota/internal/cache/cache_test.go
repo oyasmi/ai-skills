@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/oyasmi/ai-skills/tools/aiquota/internal/quota"
 )
@@ -160,5 +161,63 @@ func TestFetchSerializesConcurrentCallers(t *testing.T) {
 
 	if got := atomic.LoadInt32(&calls); got != 1 {
 		t.Fatalf("expected concurrent callers to share one upstream call via flock, got %d", got)
+	}
+}
+
+func TestFetchInvalidatesCacheWhenResetCrossed(t *testing.T) {
+	c := New(t.TempDir())
+	calls := 0
+	past := time.Now().Add(-time.Second)
+	future := time.Now().Add(time.Hour)
+	fresh := func() quota.Snapshot {
+		calls++
+		if calls == 1 {
+			return quota.Snapshot{
+				ID:      "p",
+				State:   quota.StateOK,
+				Windows: []quota.Window{{Key: "5h", Label: "5小时", UsedPercent: 80, ResetAt: &past}},
+			}
+		}
+		return quota.Snapshot{
+			ID:      "p",
+			State:   quota.StateOK,
+			Windows: []quota.Window{{Key: "5h", Label: "5小时", UsedPercent: 0, ResetAt: &future}},
+		}
+	}
+
+	first := c.Fetch("p", false, fresh)
+	second := c.Fetch("p", false, fresh)
+	third := c.Fetch("p", false, fresh)
+
+	if first.Windows[0].UsedPercent != 80 || second.Windows[0].UsedPercent != 0 {
+		t.Fatalf("expected crossed reset to refresh, got first=%v second=%v", first.Windows[0].UsedPercent, second.Windows[0].UsedPercent)
+	}
+	if calls != 2 || third.Windows[0].UsedPercent != 0 {
+		t.Fatalf("expected third call to reuse fresh post-reset cache, calls=%d", calls)
+	}
+}
+
+func TestFetchRespectsServerCooldownEvenWithForce(t *testing.T) {
+	c := New(t.TempDir())
+	calls := 0
+	until := time.Now().Add(30 * time.Second)
+	fresh := func() quota.Snapshot {
+		calls++
+		return quota.Snapshot{
+			ID:         "p",
+			State:      quota.StateError,
+			Error:      "请求过于频繁",
+			RetryAfter: &until,
+		}
+	}
+
+	first := c.Fetch("p", false, fresh)
+	second := c.Fetch("p", true, fresh) // --refresh must still obey server Retry-After
+
+	if first.State != quota.StateError || second.State != quota.StateError {
+		t.Fatalf("expected rate-limit error returned, got %+v / %+v", first, second)
+	}
+	if calls != 1 {
+		t.Fatalf("expected active Retry-After cooldown to block forced refresh, got %d calls", calls)
 	}
 }

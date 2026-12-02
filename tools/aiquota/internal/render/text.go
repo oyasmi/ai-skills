@@ -63,7 +63,7 @@ func colorize(enabled bool, code, text string) string {
 	return code + text + colorReset
 }
 
-// Text writes a compact table: one row per provider, one line per window.
+// Text writes a compact table: one section per provider, one line per window.
 func Text(w io.Writer, report quota.Report, color bool) {
 	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
 	for i, s := range report.Providers {
@@ -80,6 +80,9 @@ func writeProvider(tw io.Writer, s quota.Snapshot, color bool) {
 	if s.Plan != "" {
 		header += "  " + s.Plan
 	}
+	if s.Account != "" {
+		header += "  " + colorize(color, colorGray, "("+s.Account+")")
+	}
 	fmt.Fprintln(tw, header)
 
 	switch s.State {
@@ -89,24 +92,31 @@ func writeProvider(tw io.Writer, s quota.Snapshot, color bool) {
 	case quota.StateError:
 		fmt.Fprintf(tw, "  %s\n", colorize(color, colorRed, "错误 · "+s.Error))
 		return
+	case quota.StateStale:
+		note := s.Error
+		if note == "" {
+			note = "本地/缓存旧数据"
+		}
+		fmt.Fprintf(tw, "  %s\n", colorize(color, colorYellow, "旧数据 · "+note))
 	}
 
 	for _, win := range s.Windows {
 		percent := colorize(color, usageColor(win.UsedPercent), fmt.Sprintf("%5.1f%%", win.UsedPercent))
 		line := fmt.Sprintf("  %s\t%s\t%s", win.Label, percent, win.Detail)
-		if win.ResetAt != nil {
+		if win.ResetAt != nil && win.ResetInSeconds != nil {
 			reset := fmt.Sprintf("↻ %s（%s）", countdown(*win.ResetInSeconds), localClock(*win.ResetAt))
 			line += "\t" + colorize(color, colorGray, reset)
 		}
 		fmt.Fprintln(tw, line)
+	}
+	for _, row := range s.DetailRows {
+		fmt.Fprintf(tw, "  %s\t%s\n", row.Label, colorize(color, colorGray, row.Value))
 	}
 	if s.ValidUntil != nil {
 		fmt.Fprintf(tw, "  %s\n", colorize(color, colorGray, "到期 "+expiryLabel(*s.ValidUntil)))
 	}
 }
 
-// countdown renders seconds-until-reset as compact Chinese text, e.g.
-// "3小时12分钟" / "2天15小时" / "即将刷新".
 func countdown(seconds int64) string {
 	if seconds <= 0 {
 		return "即将刷新"
@@ -134,10 +144,6 @@ func countdown(seconds int64) string {
 	return "不到1分钟"
 }
 
-// localClock renders an absolute time for text output: local zone, seconds
-// precision, no "T"/offset noise since the reader's own clock is already in
-// that zone. Drops the year when it matches today's, since every reset here
-// is at most a few days out.
 func localClock(t time.Time) string {
 	t = t.Local()
 	if t.Year() == time.Now().Year() {

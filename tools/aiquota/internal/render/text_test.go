@@ -1,8 +1,12 @@
 package render
 
 import (
+	"bytes"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/oyasmi/ai-skills/tools/aiquota/internal/quota"
 )
 
 func TestCountdown(t *testing.T) {
@@ -87,5 +91,42 @@ func TestLocalClockDifferentYearIncludesYear(t *testing.T) {
 	want := t2.Format("2006-01-02 15:04:05")
 	if got != want {
 		t.Errorf("localClock different-year = %q, want %q", got, want)
+	}
+}
+
+func TestTextRendersStaleAccountAndDetailRows(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	reset := now.Add(2 * time.Hour)
+	secs := int64(7200)
+	report := quota.Report{
+		OK:  true,
+		Now: now,
+		Providers: []quota.Snapshot{
+			{
+				ID:      "codex:work",
+				BrandID: "codex",
+				Name:    "Codex · 工作",
+				Account: "work@example.com",
+				Plan:    "Pro",
+				State:   quota.StateStale,
+				Error:   "本地数据 · API 暂不可用",
+				Windows: []quota.Window{
+					{Key: "5h", Label: "5小时", UsedPercent: 35, ResetAt: &reset, ResetInSeconds: &secs},
+				},
+				DetailRows: []quota.DetailRow{
+					{Label: "额外用量", Value: "$3.20 / $10.00"},
+				},
+				FetchedAt: now,
+			},
+		},
+	}
+
+	var buf bytes.Buffer
+	Text(&buf, report, false)
+	out := buf.String()
+	for _, want := range []string{"Codex · 工作", "Pro", "(work@example.com)", "旧数据 · 本地数据 · API 暂不可用", "5小时", "35.0%", "额外用量", "$3.20 / $10.00"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %q in rendered text:\n%s", want, out)
+		}
 	}
 }
