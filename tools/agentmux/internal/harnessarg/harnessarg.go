@@ -150,9 +150,8 @@ var geminiSpec = spec{
 	renderModel: func(model string) []string { return []string{"--model", shellQuote(model)} },
 }
 
-// specs is keyed by harness type. It must cover service.HarnessTypes(); a
-// service-level test enforces that, since a harness with no entry here cannot
-// honor a role's model or effort at all.
+// specs lists the harnesses that append independent model and effort flags.
+// The stream harnesses build literal argv using ApplyStreamOptions.
 var specs = map[string]spec{
 	"claude-code":        claudeSpec,
 	"claude-code-ndjson": claudeSpec,
@@ -165,19 +164,23 @@ var specs = map[string]spec{
 // SupportsModel reports whether a harness can be told which model to run.
 func SupportsModel(harnessType string) bool {
 	s, ok := specs[harnessType]
-	return ok && s.renderModel != nil
+	return IsStream(harnessType) || (ok && s.renderModel != nil)
 }
 
 // SupportsEffort reports whether a harness can be told how hard to think.
 func SupportsEffort(harnessType string) bool {
 	s, ok := specs[harnessType]
-	return ok && s.effortValues != nil
+	return IsStream(harnessType) || (ok && s.effortValues != nil)
 }
 
 // EffortValue translates a canonical level into the harness's own spelling. It
 // is what `$EFFORT` expands to, and it is what a caller should show when
 // explaining a clamp.
 func EffortValue(harnessType, level string) (string, bool) {
+	if IsStream(harnessType) {
+		value, ok := claudeEffortValues[level]
+		return value, ok
+	}
 	s, ok := specs[harnessType]
 	if !ok || s.effortValues == nil {
 		return "", false
@@ -196,7 +199,7 @@ func ValidateEffort(harnessType, level string) error {
 	if !ValidLevel(level) {
 		return fmt.Errorf("unknown effort %q; valid levels are %s", level, LevelList())
 	}
-	if _, ok := specs[harnessType]; !ok {
+	if _, ok := specs[harnessType]; !ok && !IsStream(harnessType) {
 		return fmt.Errorf("harness %q has no known effort flag; put $EFFORT in the template command to pass it yourself", harnessType)
 	}
 	if !SupportsEffort(harnessType) {
@@ -234,7 +237,7 @@ func Flags(harnessType, command, model, effort string) ([]string, error) {
 			return nil, apperr.New("invalid_arguments", err.Error())
 		}
 		s := specs[harnessType]
-		if !s.hasEffort(command, model) {
+		if s.renderEffort != nil && !s.hasEffort(command, model) {
 			out = append(out, s.renderEffort(s.effortValues[effort])...)
 		}
 	}

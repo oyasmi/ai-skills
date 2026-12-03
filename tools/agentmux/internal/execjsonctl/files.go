@@ -2,6 +2,7 @@ package execjsonctl
 
 import (
 	"context"
+	"io"
 	"os"
 	"sort"
 	"strconv"
@@ -25,6 +26,20 @@ func tailFile(path string, maxBytes int64) string {
 	if int64(len(b)) > maxBytes {
 		b = b[int64(len(b))-maxBytes:]
 	}
+	return strings.TrimSpace(string(b))
+}
+
+func tailFileFrom(path string, from, maxBytes int64) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() <= from {
+		return ""
+	}
+	b, _ := io.ReadAll(io.NewSectionReader(f, max(from, info.Size()-maxBytes), min(info.Size()-from, maxBytes)))
 	return strings.TrimSpace(string(b))
 }
 

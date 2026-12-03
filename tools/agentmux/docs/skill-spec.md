@@ -264,10 +264,10 @@ skill 应提醒使用它的 Agent：
 5. `invalid_key`
    - 改用支持的白名单键名
 6. `execjson_instance_busy`
-   - 只出现在 `codex-cli-execjson`；该 prompt 未发出
+   - 出现在 `codex-cli-execjson`、`antigravity-cli`、`cursor-cli`；该 prompt 未发出
    - 先 `wait`，再原样重发；不要立刻重试，也不要用 `halt` 解锁
 7. `config_invalid`
-   - 若发生在 `codex-cli-execjson` 的 `summon`，说明模板 `command` 不是一个只带父级 flag 的 `codex exec` 前缀
+   - 若发生在 `codex-cli-execjson` 的 `summon`，说明模板 `command` 不是一个只带父级 flag 的 `codex exec` 前缀。Antigravity/Cursor 出现该错误时检查 CLI 前缀和由 agentmux 管理的协议或续接参数
 
 ---
 

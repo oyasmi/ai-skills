@@ -10,6 +10,7 @@
 | `process_not_running` | 实例已停止 | 错误信息里带 `end_reason`；用 `inspect --json` 读墓碑的 `end_reason`、`ended_at`、`last_error`，判断是被 halt 还是崩溃，再决定是否用同名 `summon` 重建 |
 | `session_not_found` | 运行时会话缺失 | 同上 |
 | `instance_busy` | `run` 或 `prompt --wait-if-busy` 在给定预算内等到实例仍然忙 | 加大 `--timeout`/`--wait-if-busy`，或换一个实例名；不要立即重试 |
+| `execjson_resume_unavailable` | Antigravity/Cursor 会话缺少可用 ID，或续接时身份校验失败 | 检查 `resume_error` 和已有输出，用新实例从必要上下文继续 |
 | `execjson_instance_busy` | 直接用 `prompt`（不带 `--wait-if-busy`）撞上正在跑的 turn，任务指令没有发出 | 用 `prompt --wait-if-busy <duration>` 重发，或先 `wait` 再原样重发；不要用 `halt` 解锁 |
 | `invalid_key` | 按键不在白名单 | 改用 `Enter`、`C-c`、`Escape`、`Up`、`Down`、`Tab` |
 | `invalid_arguments` | 参数错误 | 按提示修正；实例名和 flag 可以混排；`attach`/`logs` 不支持 `--json`；`--new` 与 `--since` 互斥；`--detach` 不能与 `--history`/`--trace`/`--raw` 同时使用 |
@@ -37,3 +38,5 @@
 - `invalid value for --effort`：取值拼错了，按提示里列出的档位改。
 
 档位在目标 CLI 词表更窄时会被向下夹取（例如 claude 的 `off`/`minimal` 都变成 `low`），这不是错误：`agentmux doctor` 会标出发生夹取的模板，`agentmux inspect <名称>` 的 `command` 显示实际启动的命令。
+
+Antigravity/Cursor 的 `config_invalid` 通常是模板命令含位置参数、手工续接或冲突的输出格式。按 [harness 差异参考](harness.md#antigravity-与-cursor) 修正模板。若 `wait --collect --json` 返回 `turn_state: failed`，优先读 `last_error`；协议流中途结束时，`content` 可能包含部分答案。

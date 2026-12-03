@@ -111,3 +111,26 @@ func TestRunDoctorRejectsPositionalArguments(t *testing.T) {
 		t.Fatalf("unexpected stderr: %q", stderr.String())
 	}
 }
+
+func TestDoctorChecksStreamCommandConflictsAndPermissions(t *testing.T) {
+	stateHome, configHome := setupXDGHome(t)
+	t.Setenv("XDG_STATE_HOME", stateHome)
+	t.Setenv("XDG_CONFIG_HOME", configHome)
+	writeDoctorConfig(t, configHome, `version: 1
+templates:
+  cursor:
+    command: sh
+    harness_type: cursor-cli
+  agy:
+    command: sh --resume=old
+    harness_type: antigravity-cli
+`)
+
+	var stdout, stderr bytes.Buffer
+	code := Run(context.Background(), []string{"doctor", "--json"}, &stdout, &stderr)
+	if code == 0 || !strings.Contains(stdout.String(), "print mode may propose edits") ||
+		!strings.Contains(stdout.String(), "agentmux manages print mode") ||
+		!strings.Contains(stdout.String(), "no TUI templates configured") {
+		t.Fatalf("doctor code=%d stdout=%s stderr=%s", code, &stdout, &stderr)
+	}
+}

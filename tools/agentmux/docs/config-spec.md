@@ -365,6 +365,8 @@ model: sonnet
    - `claude-code` / `claude-code-ndjson`：`claude --model` 的取值，例如 `opus`、`sonnet`、
      `haiku`，或完整名 `claude-sonnet-4-5`
    - `codex-cli` / `codex-cli-execjson`：`codex --model` 的取值，例如 `gpt-5.6-luna`
+   - `antigravity-cli`：`agy models` 列出的模型名，用 `--model` 传入
+   - `cursor-cli`：原版 Cursor CLI 的模型名，支持 `<model>[context=…,effort=…]`
    - `pi-rpc`：`pi --model` 的 `provider/id` 形式，例如 `zai-coding-cn/glm-4.7`；
      `pi --list-models` 列出本机可用组合
    - `gemini-cli`：`gemini --model` 的取值
@@ -428,6 +430,7 @@ system_prompt: |
    | --- | --- | --- |
    | `claude-code-ndjson` | 原生 `claude --append-system-prompt` | 整个会话，含 `resume` 后的所有 turn |
    | `pi-rpc` | 原生 `pi --append-system-prompt` | 整个会话 |
+   | `antigravity-cli` / `cursor-cli` | 文本前缀 `[SYSTEM]\n…\n\n[USER]\n…` | 每个新 CLI 会话的第一条 prompt |
    | `codex-cli-execjson` | 文本前缀 `[SYSTEM]\n…\n\n[USER]\n…` | **只拼在首条 prompt 前面**，后续 turn 不再重复 |
    | `claude-code` / `codex-cli` / `gemini-cli`（TUI） | 同上，文本前缀 | **只拼在首条 prompt 前面** |
 
@@ -512,13 +515,21 @@ harness_type: claude-code
 3. 当前内建识别 `claude-code`、`codex-cli`、`gemini-cli` 三类 TUI harness
 4. 这三类 harness 启用基于 tmux `pane_title` 的精确 idle 检测
 5. 对 `wait` 命令，这三类 harness 可走轻量 pane 元信息轮询，不必反复 `capture-pane`
-6. 另识别三类结构化 harness，它们不使用 tmux：
+6. 另识别五类结构化 harness，它们不使用 tmux：
    - `claude-code-ndjson`：一个长驻的 Claude Code `stream-json` 进程承载所有 turn
    - `codex-cli-execjson`：每个 turn 拉起一个 `codex exec --json` 进程，多轮靠 `resume <thread_id>` 串联
+   - `antigravity-cli` 和 `cursor-cli`：每轮独立进程，使用 stdin 文本和 stream-json stdout，通过 CLI 会话 ID 续接
    - `pi-rpc`：一个长驻的 `pi --mode rpc` 进程承载所有 turn，靠带内 JSONL 命令/事件驱动，`agent_settled` 事件作为 idle 信号
 7. `codex-cli-execjson` 的 `command` 必须是只带父级 flag 的 `codex exec` 前缀；`resume`、`--json`、`-` 由 agentmux 注入，`--ask-for-approval`、`--ephemeral`、`--json`、`-o`、管道与重定向会在 `summon` 阶段被拒绝
 8. `pi-rpc` 的 `command` 为 `pi` 前缀（可含 `--model $MODEL`）；`--mode rpc`、`--session-id`、`--append-system-prompt` 由 agentmux 注入。`--session-id` 兼作新建与 resume（相同 cwd + 相同 id 即恢复既有会话）
 9. 未知值保留在实例元数据中，但行为回退到通用模式
+
+#### Antigravity 与 Cursor 命令前缀
+
+- 以 CLI 可执行文件和受支持的普通 flag 配置 `command`。带空格的参数可引用；模板变量按单个参数展开。需要设置环境时使用 `env`。agentmux 管理输入、输出和续接参数，拒绝位置参数、交互/续接开关和冲突的协议格式。
+- Antigravity 独立注入 `--model` 和 `--effort`，两者可以分别为空。Cursor 把档位写进自动注入的模型 ID；固定模型 flag、手写模型占位符、`auto` 和已有 `effort=` 均保留原选择。Cursor 没有独立的 `--effort`。
+- 两者都把 `off` 和 `minimal` 映射为 `low`，其余档位同名。两者的默认 scout 模板留空 `model` 和 `effort`，使用本机 CLI 的默认设置。命令里的模型/档位占位符未设置时，整项 flag 会省略并报告 warning。
+- 已有 `config.yaml` 在升级时继续原样加载。需要新角色时从 [默认配置示例](../examples/config.yaml) 合并 `agy-scout` 或 `cursor-scout`。
 
 ---
 

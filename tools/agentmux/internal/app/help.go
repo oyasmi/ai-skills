@@ -171,7 +171,7 @@ Output:
 
 Notes:
   A template is a role, not a harness: its description says which situations it is for and how to drive it correctly, while harness_type and command are the technical detail behind it.
-  model and effort together are the role's strength dial. effort is one of low, medium, high, xhigh, max, plus minimal and off where the harness has them; agentmux translates it per harness (claude --effort, pi --thinking, codex -c model_reasoning_effort=) and clamps into a narrower vocabulary rather than refusing the role.
+  model and effort together are the role's strength dial. effort is one of low, medium, high, xhigh, max, plus minimal and off where the harness has them; agentmux translates it per harness (claude --effort, pi --thinking, codex -c model_reasoning_effort=, agy --effort, Cursor model[effort=]) and clamps into a narrower vocabulary rather than refusing the role.
   Text mode shortens long values to fit the terminal. Use --json when choosing a role programmatically or when you need the full description.
   A blank model or effort in configuration is shown as default; cwd and harness use their resolved defaults.
   If the config file does not exist yet, the built-in templates are shown without creating config or state files.
@@ -283,7 +283,7 @@ Behavior:
   If the named instance exists with a different template, summon returns an error and you must use a new name.
   If --prompt is provided, summon sends the prompt for both new and reused instances.
   Reusing an instance does not mutate its stored config, so --model and --effort are ignored on reuse; use a new name to change a role's strength.
-  --model and --effort become the harness's own flags, appended to the template command: claude and pi take --model, codex takes --model plus -c model_reasoning_effort=<level>, and effort is claude --effort or pi --thinking. A command that already sets one of those itself, or positions $MODEL or $EFFORT by hand, is left alone. inspect shows the command that was actually launched.
+  --model and --effort become the harness's own flags, appended to the template command: claude and pi take --model, codex takes --model plus -c model_reasoning_effort=<level>, agy takes --model and --effort, and Cursor adds [effort=...] to an injected model. Claude uses --effort and pi uses --thinking. A command that already sets one of those itself, or positions $MODEL or $EFFORT by hand, is left alone. inspect shows the command that was actually launched.
   If another active instance already points at the same cwd, data.warnings includes "cwd_shared:<that-instance-name>". This does not block the summon: agentmux isolates agent processes, not files, so two writers sharing a checkout will race on the same working tree and Git state, but a read-only reviewer sharing a cwd with a writer is legitimate. Give parallel writers their own worktree and --cwd instead.
 
 Examples:
@@ -348,7 +348,7 @@ Notes:
   If text appears in the input box but execution does not start, follow up with --key Enter.
   For some TUI harnesses, especially Claude Code, very long stdin payloads may be less reliable than writing instructions to a file and sending a short follow-up prompt.
   On structured harnesses only C-c is meaningful; other keys are accepted as no-ops.
-  Without --wait-if-busy, sending to a busy instance either fails outright (codex-cli-execjson: execjson_instance_busy) or is accepted and queued behind whatever is already running (claude-code-ndjson, pi-rpc). --wait-if-busy makes every harness behave the same way: wait for the current work to clear, then send. data.queued_ms in JSON output reports how much of that budget was actually spent waiting.
+  Without --wait-if-busy, sending to a busy instance either fails outright (codex-cli-execjson, antigravity-cli, cursor-cli: execjson_instance_busy) or is accepted and queued behind whatever is already running (claude-code-ndjson, pi-rpc). --wait-if-busy makes every harness behave the same way: wait for the current work to clear, then send. data.queued_ms in JSON output reports how much of that budget was actually spent waiting.
   Exhausting --wait-if-busy without the instance going idle fails with instance_busy instead of sending.
 
 Examples:
@@ -391,6 +391,8 @@ Notes:
   Use --raw (optionally with --history 0) for debugging; the untouched event stream is always kept in the instance output.jsonl.
   Every structured capture returns data.next_cursor; pass it back as --since to read only what arrived after it, which is how a long run is watched cheaply.
   --new does the same thing without a cursor to carry: the instance remembers where the last --new call left off and starts from there, so a plain "capture --new --json" in a loop is enough to watch a long run. The first --new call on an instance behaves like an ordinary capture.
+  For Antigravity and Cursor, capture exposes session_id, resume_available, usage_known, and the latest tool progress when present. Antigravity also exposes structured_output when the CLI returns it.
+
   --since and --new both override --scope, are not capped by the default message limit, and need a recorded event stream, so terminal harnesses reject them.
   capture is for reading output, not for waiting or querying status by itself.
   Use inspect --json when you only need current status or pane title.
@@ -466,7 +468,7 @@ Notes:
   Use inspect or list when you want to query status without blocking.
   For title-signaling harnesses such as claude-code, codex-cli, and gemini-cli, completion is inferred from pane_title idle markers.
   For claude-code-ndjson, completion is inferred from protocol events.
-  For codex-cli-execjson, completion means the turn process exited; a failed turn still satisfies wait, and the reason is reported by capture --json as last_error.
+  For codex-cli-execjson, antigravity-cli, and cursor-cli, wait returns after the turn process exits. Read turn_state and last_error from wait --collect --json or capture --json to distinguish failure from success.
   For pi-rpc, completion is inferred from the agent_settled protocol event, which fires only after retries, compaction, and any queued follow-up prompts have drained.
   For generic harnesses, completion falls back to screen stability heuristics.
   Without --collect, the title-signaling path polls pane metadata only and does not capture screen content.

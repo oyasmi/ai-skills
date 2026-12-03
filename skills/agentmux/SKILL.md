@@ -144,7 +144,7 @@ agentmux logs <名称> --follow         # 先读历史，再跟随新增事件
 
 读取 `wait` 结果时：
 
-- `ok: true`、`timed_out: false`、`status: idle`：本轮已经结束。
+- `ok: true`、`timed_out: false`、`status: idle`：本轮已经结束。用 `wait --collect --json` 或 `capture --json` 读取 `turn_state` 和 `last_error`（字段可用时），确认任务是否成功。
 - `ok: true`、`timed_out: true`、`status: busy`：仍在工作；继续等待。
 - `ok: false`：实例或运行环境确实失败；按 `error_code` 处理。
 
@@ -186,6 +186,7 @@ agentmux prompt <名称> --wait-if-busy 3m --text "<追加指令>" --json
 - `--model` 和 `--effort` 只影响新建实例。复用同名实例不会改变其配置，因此升档时必须换实例名。
 - Agentmux 隔离运行实例，不隔离仓库文件。同一 `cwd` 的实例共享工作树、Git 状态和构建产物。
 - 只并行执行输入、文件所有权和验收方法彼此独立的分片。不要让多个写入者并发修改同一个 checkout；并行写入时为每个实例创建独立 worktree，并传入不同的 `--cwd`，无法隔离时只保留一个写入者。
+- Antigravity/Cursor 的 `execution.denied_actions` 或工具记录只说明 CLI 报告的动作；需要落盘时检查工作树或实际产物。
 - 角色名不决定是否写入。会落盘方案、报告、脚本或测试产物的 `planner`、`reviewer`、`verifier` 同样按写入者处理。
 
 ## 故障和中断

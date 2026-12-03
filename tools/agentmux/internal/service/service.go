@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -80,12 +81,7 @@ type SummonInput struct {
 type SummonResult struct {
 	Instance instance.Instance
 	Reused   bool
-	// Warnings are non-blocking; each is "cwd_shared:<other-instance-name>"
-	// for another active instance already pointed at the same cwd. Agentmux
-	// isolates agent processes, not files, so two writers sharing a checkout
-	// will race on the same working tree and Git state -- worth flagging,
-	// but not worth refusing, since a read-only reviewer sharing a cwd with a
-	// writer is a legitimate setup.
+	// Warnings reports shared working directories and harness configuration notes.
 	Warnings []string
 }
 
@@ -201,16 +197,12 @@ func (s Service) Inspect(ctx context.Context, name string) (instance.Instance, e
 // resumeStructured rebuilds a dead structured instance against its existing
 // agent-side session, in a fresh transport dir so one directory maps to one
 // process lifetime.
-func (s Service) resumeStructured(ctx context.Context, h harness, old instance.Instance, resolved config.ResolvedTemplate, cwd, name string) (instance.Instance, error) {
+func (s Service) resumeStructured(ctx context.Context, h harness, old instance.Instance, resolved config.ResolvedTemplate, cwd, command string) (instance.Instance, error) {
 	sessionID, err := naming.GenerateSessionID()
 	if err != nil {
 		return instance.Instance{}, err
 	}
 	now := time.Now()
-	command, err := buildCommand(resolved, cwd, name)
-	if err != nil {
-		return instance.Instance{}, err
-	}
 	inst := old
 	inst.SessionID = sessionID
 	inst.Model = resolved.Model
@@ -222,6 +214,10 @@ func (s Service) resumeStructured(ctx context.Context, h harness, old instance.I
 	inst.Shell = resolved.Shell
 	inst.Env = resolved.Env
 	inst.TransportDir = ""
+	inst.ReadCursor = ""
+	inst.EndedAt = time.Time{}
+	inst.EndReason = ""
+	inst.LastError = ""
 	inst.ProcessID = 0
 	inst.ProcessGroupID = 0
 	inst.Status = instance.StatusStarting
@@ -262,14 +258,21 @@ func (s Service) Summon(ctx context.Context, in SummonInput) (SummonResult, erro
 			}
 			if next.Status == instance.StatusLost || next.Status == instance.StatusExited {
 				h, structured := s.harnessFor(next)
-				if structured && next.Template == resolved.Name && h.CanResume(next) {
-					resumed, err := s.resumeStructured(ctx, h, next, resolved, cwd, name)
+				if structured && next.Template == resolved.Name && next.HarnessType == resolved.HarnessType && h.CanResume(next) {
+					command, warnings, err := BuildCommand(resolved, cwd, name)
 					if err != nil {
 						return err
 					}
-					reg.Put(resumed)
-					res = SummonResult{Instance: resumed, Reused: false}
-					return nil
+					if !harnessarg.IsStream(next.HarnessType) || (next.CWD == cwd && next.Command == command &&
+						next.SystemPrompt == resolved.SystemPrompt && maps.Equal(next.Env, resolved.Env)) {
+						resumed, err := s.resumeStructured(ctx, h, next, resolved, cwd, command)
+						if err != nil {
+							return err
+						}
+						reg.Put(resumed)
+						res = SummonResult{Instance: resumed, Warnings: warnings}
+						return nil
+					}
 				}
 				// The name is free again; the tombstone is replaced below.
 				reg.Delete(name)
@@ -295,7 +298,7 @@ func (s Service) Summon(ctx context.Context, in SummonInput) (SummonResult, erro
 		if err != nil {
 			return err
 		}
-		command, err := buildCommand(resolved, cwd, name)
+		command, warnings, err := BuildCommand(resolved, cwd, name)
 		if err != nil {
 			return err
 		}
@@ -331,7 +334,7 @@ func (s Service) Summon(ctx context.Context, in SummonInput) (SummonResult, erro
 			inst.Status = instance.StatusIdle
 		}
 		reg.Put(inst)
-		res = SummonResult{Instance: inst, Reused: false}
+		res = SummonResult{Instance: inst, Warnings: warnings}
 		return nil
 	})
 	if err != nil {
@@ -341,7 +344,7 @@ func (s Service) Summon(ctx context.Context, in SummonInput) (SummonResult, erro
 	if err != nil {
 		return SummonResult{}, err
 	}
-	res.Warnings = warnings
+	res.Warnings = append(res.Warnings, warnings...)
 	if prompt := strings.TrimSpace(resolved.Prompt); prompt != "" {
 		inst, err := s.Prompt(ctx, res.Instance.Name, prompt, "")
 		if err != nil {
@@ -1345,7 +1348,7 @@ func quote(v string) string {
 	return "'" + strings.ReplaceAll(v, "'", "'\"'\"'") + "'"
 }
 
-// buildCommand turns a template's command into the argv a harness is actually
+// BuildCommand turns a template's command into the argv a harness is actually
 // launched with: placeholders expanded, and the role's model and effort added in
 // whatever spelling this harness understands.
 //
@@ -1353,16 +1356,26 @@ func quote(v string) string {
 // used to be that only a `$MODEL` placeholder had any effect, so a template that
 // named a model without one silently ran the CLI's default -- a role that looked
 // configured and was not.
-func buildCommand(resolved config.ResolvedTemplate, cwd, instanceName string) (string, error) {
+func BuildCommand(resolved config.ResolvedTemplate, cwd, instanceName string) (string, []string, error) {
+	if harnessarg.IsStream(resolved.HarnessType) {
+		args, err := harnessarg.StreamArgs(resolved.Command)
+		if err != nil {
+			return "", nil, err
+		}
+		args, warnings, err := harnessarg.ApplyStreamOptions(resolved.HarnessType, args, resolved.Model, resolved.Effort, func(arg string) string {
+			return expandCommand(arg, resolved.HarnessType, strings.TrimSpace(resolved.Model), strings.TrimSpace(resolved.Effort), cwd, instanceName, resolved.Name)
+		})
+		return harnessarg.FormatStreamCommand(args), warnings, err
+	}
 	extra, err := harnessarg.Flags(resolved.HarnessType, resolved.Command, resolved.Model, resolved.Effort)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	command := strings.TrimSpace(resolved.Command)
 	if len(extra) > 0 {
 		command += " " + strings.Join(extra, " ")
 	}
-	return expandCommand(command, resolved.HarnessType, resolved.Model, resolved.Effort, cwd, instanceName, resolved.Name), nil
+	return expandCommand(command, resolved.HarnessType, resolved.Model, resolved.Effort, cwd, instanceName, resolved.Name), nil, nil
 }
 
 func expandCommand(command, harnessType, model, effort, cwd, instanceName, templateName string) string {

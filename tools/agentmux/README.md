@@ -2,7 +2,7 @@
 
 `agentmux` 是一个面向 AI Agent 的 coding-agent harness 多路复用器（multiplexer）：用同一套命令行接口统一管理多种外部 coding agent 的运行方式，既可以通过结构化协议（如 Claude Code 的 NDJSON、`codex exec --json`）直接驱动 headless 进程，也可以用隔离的 `tmux` session 运行传统 TUI 终端 Agent，并为编排器提供统一的实例管理、输出读取、输入注入和结构化输出。
 
-`mux` 得名于「multiplexer」：早期版本主要靠 tmux pane 承载多个 Agent 实例，因此曾经把 `agentmux` 理解为「tmux 的 agent 化封装」。但现在 headless/结构化 harness（`claude-code-ndjson`、`codex-cli-execjson`、`pi-rpc`）已经是更常用的方式，tmux 只是其中受支持的一种 TUI 运行时，不再是唯一或主要的手段。
+`mux` 得名于「multiplexer」：早期版本主要靠 tmux pane 承载多个 Agent 实例，因此曾经把 `agentmux` 理解为「tmux 的 agent 化封装」。但现在 headless/结构化 harness（`claude-code-ndjson`、`codex-cli-execjson`、`pi-rpc`、`antigravity-cli`、`cursor-cli`）已经是更常用的方式，tmux 只是其中受支持的一种 TUI 运行时，不再是唯一或主要的手段。
 
 当前目标平台：
 
@@ -75,20 +75,19 @@ Windows 不是首要目标。
 
 面向 Agent 编排的读取建议：机器读取仍使用 `capture --json`；人类想看完整对话时使用 `logs`，需要实时观察时加 `--follow`。
 
-### 两种结构化 harness 的差异
+### 结构化 harness 的进程模型
 
-`claude-code-ndjson` 与 `codex-cli-execjson` 都不依赖 tmux，但底层进程模型完全不同：
+结构化 harness 无需 tmux。Claude Code 和 Pi 保留进程，Codex、Antigravity 和 Cursor 每轮启动一个短进程。
 
-| | `claude-code-ndjson` | `codex-cli-execjson` |
+| | `claude-code-ndjson`、`pi-rpc` | `codex-cli-execjson`、`antigravity-cli`、`cursor-cli` |
 |---|---|---|
 | 进程模型 | 1 实例 = 1 长驻进程 = N turns | 1 实例 = N 个短命进程，每 turn 一个 |
-| 多轮机制 | 同一进程内连续 turn | `codex exec resume <thread_id>` |
+| 多轮机制 | 同一进程内连续 turn | 按 CLI 会话 ID 调用 `resume`、`--conversation` 或 `--resume` |
 | 实例存活 | 等同于进程存活 | 与进程无关；turn 之间没有进程 |
 | `summon` | 立即启动进程 | 不启动任何进程 |
 | busy 时 `prompt` | 入队 | 报错 `execjson_instance_busy` |
-| 成本字段 | `total_cost_usd` | codex 不提供，恒为 0 |
 
-因此 `codex-cli-execjson` 实例在两个 turn 之间是 `idle` 且 `process_id` 为 0，这是正常状态，不代表实例已退出。
+每轮启动进程的实例在两轮之间显示 `idle`，`inspect --json` 的 `process_id` 为空。
 
 补充约束：
 
@@ -102,6 +101,8 @@ Windows 不是首要目标。
 1. `tmux >= 3.x`，用于 `claude-code`、`codex-cli`、`gemini-cli` 等 TUI harness
 2. `claude`，用于 `claude-code-ndjson` harness
 3. `codex >= 0.142`，用于 `codex-cli-execjson` harness
+4. `pi`，用于 `pi-rpc` harness
+5. `agy` 与原版 Cursor CLI（通常为 `cursor-agent`），用于 `antigravity-cli` 和 `cursor-cli`。两个 CLI 需分别完成认证。若本机的 `cursor-agent --version` 显示 Grok Build，模板的 `command` 应指向原版 Cursor CLI 的可执行文件。
 
 构建依赖：
 
@@ -295,6 +296,8 @@ agentmux 把它和 `model` 一起翻译成目标 harness 自己的 flag：
 | --- | --- | --- |
 | `claude-code`、`claude-code-ndjson` | `--model` | `--effort` |
 | `codex-cli`、`codex-cli-execjson` | `--model` | `-c model_reasoning_effort=` |
+| `antigravity-cli` | `--model` | `--effort` |
+| `cursor-cli` | `--model` | 注入模型时附加 `[effort=…]` |
 | `pi-rpc` | `--model` | `--thinking` |
 | `gemini-cli` | `--model` | 不支持，设置即报错 |
 
@@ -367,6 +370,24 @@ templates:
 
 只读角色（`planner`、`reviewer`）用 `--sandbox read-only` 而不是只在 `system_prompt` 里叮嘱：
 那是进程级约束，因此只读角色可以和写入型角色共享同一个 `cwd`。
+
+### Antigravity 与 Cursor
+
+默认配置和安装示例提供 `agy-scout`（`agy`）和 `cursor-scout`（`cursor-agent --mode ask`）。两者将模型与档位交给本机 CLI 设置。升级后，已有配置文件继续按原内容加载；需要新角色时，从 [examples/config.yaml](examples/config.yaml) 复制所需的模板项。仅配置已安装的 CLI 时，`doctor` 才能通过所有模板的可执行文件检查。
+
+```bash
+agentmux run --template agy-scout --name repo-scout --cwd /path/to/repo --keep \
+  --prompt "用代码路径说明构建入口" --timeout 2m --json
+agentmux prompt repo-scout --text "补上测试入口" --json
+agentmux wait repo-scout --timeout 2m --collect --json
+```
+
+- 两者通过 stdin 接收任务。agentmux 为 Cursor 增加 `-p` 和 `--trust`，为两个 CLI 设置 `--output-format stream-json`。Antigravity 的 `-p/--print/--prompt` 消费一个参数，放进模板会阻断 stdin。显式续接、交互选项、位置参数和冲突的输出格式会在启动前报错。
+- Cursor 写入角色需要明确设置 `--force`（也支持 `-f` 或 `--yolo`），并使用允许写入的模式。Antigravity 的 CLI 权限规则、`--settings` 或 `--mode accept-edits` 决定写入权限；需要审查的动作可能在 headless 模式直接被拒绝。`--mode plan` 只提供规划行为，读写权限由 CLI 规则控制。
+- 检查 `data.turn_state` 和 `data.last_error` 判断任务结果。`ok: true` 表示 agentmux 成功完成了调用。失败或协议断流时仍可读到部分输出。会话 ID 不匹配时，原实例阻止下一次续接，应创建新实例并补充上下文。
+- `capture --json` 还可读取 `progress`、`execution`、`resume_available`、`usage_known` 和 `malformed_event_count`。Antigravity 返回结构化结果时提供 `structured_output`；拒绝的操作见 `execution.denied_actions`。完整事件用 `--raw` 或 `attach` 检查。
+
+字段和会话恢复规则见 [execjson transport](docs/execjson-transport-design.md#antigravity-与-cursor-stream-json)。
 
 ## 常用命令
 
@@ -581,7 +602,7 @@ agentmux list --all --json
 ### `attach`
 
 1. TUI harness 会进入对应 tmux session
-2. `claude-code-ndjson`、`codex-cli-execjson` 和 `pi-rpc` 没有交互式 TUI；查看可读对话使用 `logs`，`attach` 保留为原始事件流调试入口
+2. 所有结构化 harness 都没有交互式 TUI；查看可读对话使用 `logs`，`attach` 保留为原始事件流调试入口
 3. `attach` 是交互式命令，不支持 `--json`
 
 ## 并发安全

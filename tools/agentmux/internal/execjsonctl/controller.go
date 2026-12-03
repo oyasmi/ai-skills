@@ -12,6 +12,7 @@ import (
 
 	"github.com/oyasmi/ai-skills/tools/agentmux/internal/apperr"
 	"github.com/oyasmi/ai-skills/tools/agentmux/internal/capture"
+	"github.com/oyasmi/ai-skills/tools/agentmux/internal/harnessarg"
 	"github.com/oyasmi/ai-skills/tools/agentmux/internal/instance"
 )
 
@@ -27,13 +28,9 @@ const (
 	interruptGrace      = 5 * time.Second
 )
 
-// Controller drives Codex CLI through `codex exec --json`.
-//
-// Unlike the claude-code-ndjson harness there is no long-lived agent process.
-// An instance is a thread id plus a transport directory; each prompt spawns one
-// short-lived `codex exec` (or `codex exec resume`) process that exits when the
-// turn ends. Process death therefore means "turn finished", never "instance
-// gone" -- see Reconcile.
+// Controller runs one detached process per prompt for the execjson harnesses.
+// A turn process exiting leaves the instance idle so the next prompt can
+// resume the CLI session.
 type Controller struct {
 	StateDir string
 	PollMS   int
@@ -58,9 +55,7 @@ func statePath(inst instance.Instance) string {
 
 func nowUTC() time.Time { return time.Now().UTC() }
 
-// CanResume reports whether codex recorded a thread we can hand to
-// `codex exec resume`. A thread only exists once the agent emitted
-// thread.started, so a summoned-but-never-prompted instance cannot resume.
+// CanResume reports whether the CLI established a session that can be resumed.
 func (c Controller) CanResume(inst instance.Instance) bool {
 	if inst.TransportDir == "" {
 		return false
@@ -72,10 +67,16 @@ func (c Controller) CanResume(inst instance.Instance) bool {
 	return st.ResumeAvailable && st.ThreadID != ""
 }
 
-// Start prepares the transport directory. It deliberately spawns nothing: a
-// codex instance has no process until its first prompt.
+// Start prepares the transport directory. The first prompt starts a process.
 func (c Controller) Start(ctx context.Context, inst instance.Instance, command, systemPrompt string, resume bool) (instance.Instance, error) {
-	if err := ValidateCommand(command); err != nil {
+	validate := ValidateCommand
+	if harnessarg.IsStream(inst.HarnessType) {
+		validate = func(command string) error {
+			_, err := harnessarg.StreamArgs(command)
+			return err
+		}
+	}
+	if err := validate(command); err != nil {
 		return instance.Instance{}, err
 	}
 	dir := inst.TransportDir
@@ -125,20 +126,29 @@ func (c Controller) SendPrompt(ctx context.Context, inst instance.Instance, text
 	if inst.TransportDir == "" {
 		return inst, apperr.New("execjson_state_error", "instance has no transport dir")
 	}
-	if sp := strings.TrimSpace(inst.SystemPrompt); sp != "" && !inst.FirstPromptSent {
-		payload = "[SYSTEM]\n" + sp + "\n\n[USER]\n" + payload
-	}
-
+	stream := harnessarg.IsStream(inst.HarnessType)
 	var pid, pgid int
+	var blocked error
 	err := withStateLocked(statePath(inst), func(st *State) error {
 		if i := runningTurn(st); i >= 0 {
-			if processAlive(st.Turns[i].PID) {
+			if turnAlive(inst, st.Turns[i]) {
 				return apperr.New("execjson_instance_busy", fmt.Sprintf("instance %q is running a turn; wait for it before prompting again", inst.Name))
 			}
 			c.finalize(inst, st, i, false)
 		}
 		if st.Status == statusExited {
 			return apperr.New("process_not_running", fmt.Sprintf("instance %q has been halted", inst.Name))
+		}
+		if st.ResumeError != "" {
+			blocked = apperr.New("execjson_resume_unavailable", st.ResumeError+"; summon a new instance and include the required context")
+			return nil
+		}
+		firstPrompt := !inst.FirstPromptSent
+		if stream {
+			firstPrompt = st.ThreadID == ""
+		}
+		if sp := strings.TrimSpace(inst.SystemPrompt); sp != "" && firstPrompt {
+			payload = "[SYSTEM]\n" + sp + "\n\n[USER]\n" + payload
 		}
 
 		turn := len(st.Turns)
@@ -147,7 +157,19 @@ func (c Controller) SendPrompt(ctx context.Context, inst instance.Instance, text
 		}
 		_ = os.Remove(exitCodePath(inst.TransportDir, turn))
 
-		command := buildTurnCommand(inst.Command, st.ThreadID)
+		var command, resumeID string
+		var stderrOffset int64
+		if stream {
+			var err error
+			command, err = harnessarg.StreamTurnCommand(inst.HarnessType, inst.Command, st.ThreadID)
+			if err != nil {
+				return err
+			}
+			resumeID = st.ThreadID
+			stderrOffset = fileSize(stderrPath(inst))
+		} else {
+			command = buildTurnCommand(inst.Command, st.ThreadID)
+		}
 		script := runScriptPath(inst.TransportDir, turn)
 		if err := writeRunScript(inst.TransportDir, script, command, turn); err != nil {
 			return err
@@ -173,13 +195,20 @@ func (c Controller) SendPrompt(ctx context.Context, inst instance.Instance, text
 		}); err != nil {
 			return err
 		}
+		var processStart string
+		if stream {
+			processStart, _ = procStart(pid)
+		}
 		st.Turns = append(st.Turns, Turn{
-			Index:       turn,
-			StartedAt:   now,
-			StartOffset: startOffset,
-			PID:         pid,
-			PGID:        pgid,
-			State:       TurnRunning,
+			Index:        turn,
+			StartedAt:    now,
+			StartOffset:  startOffset,
+			PID:          pid,
+			PGID:         pgid,
+			State:        TurnRunning,
+			ResumeID:     resumeID,
+			StderrOffset: stderrOffset,
+			ProcessStart: processStart,
 		})
 		st.Status = statusBusy
 		return nil
@@ -193,6 +222,10 @@ func (c Controller) SendPrompt(ctx context.Context, inst instance.Instance, text
 			waitForExit(ctx, pid, interruptGrace)
 		}
 		return inst, err
+	}
+
+	if blocked != nil {
+		return inst, blocked
 	}
 
 	now := nowUTC()
@@ -268,17 +301,28 @@ func (c Controller) sync(inst instance.Instance, st *State) {
 		}
 		return
 	}
-	if processAlive(st.Turns[i].PID) {
+	if turnAlive(inst, st.Turns[i]) {
 		st.Status = statusBusy
 		return
 	}
 	c.finalize(inst, st, i, false)
 }
 
+func turnAlive(inst instance.Instance, t Turn) bool {
+	if harnessarg.IsStream(inst.HarnessType) {
+		return streamTurnAlive(inst, t)
+	}
+	return processAlive(t.PID)
+}
+
 // finalize resolves a turn whose process is gone. The three outcomes are
 // distinguished by what reached output.jsonl, falling back to stderr when the
 // process died before emitting any terminal event.
 func (c Controller) finalize(inst instance.Instance, st *State, i int, cancelled bool) {
+	if harnessarg.IsStream(inst.HarnessType) {
+		c.finalizeStream(inst, st, i, cancelled)
+		return
+	}
 	t := &st.Turns[i]
 	events, next, err := readEvents(outputPath(inst), t.StartOffset)
 	if err != nil {
@@ -329,6 +373,9 @@ func (c Controller) finalize(inst instance.Instance, st *State, i int, cancelled
 }
 
 func (c Controller) Capture(ctx context.Context, inst instance.Instance, opts capture.Options) (capture.Snapshot, error) {
+	if harnessarg.IsStream(inst.HarnessType) {
+		return c.captureStream(inst, opts)
+	}
 	st, err := c.load(inst)
 	if err != nil {
 		return capture.Snapshot{}, err
@@ -402,7 +449,7 @@ func (c Controller) Wait(ctx context.Context, inst instance.Instance, timeout ti
 			return capture.Snapshot{CapturedAt: nowUTC()}, nil
 		}
 		if time.Now().After(deadline) {
-			return capture.Snapshot{}, apperr.New("capture_timeout", "timed out before the codex turn finished")
+			return capture.Snapshot{}, apperr.New("capture_timeout", "timed out before the execjson turn finished")
 		}
 		if err := sleepPoll(ctx, c.poll()); err != nil {
 			return capture.Snapshot{}, err
@@ -413,6 +460,13 @@ func (c Controller) Wait(ctx context.Context, inst instance.Instance, timeout ti
 // Interrupt cancels the running turn. codex exec has no in-band interrupt, so
 // SIGINT ends the process and therefore the turn.
 func (c Controller) Interrupt(ctx context.Context, inst instance.Instance) (instance.Instance, error) {
+	if harnessarg.IsStream(inst.HarnessType) {
+		st, err := c.stopStream(ctx, inst, syscall.SIGINT, interruptGrace, false)
+		if err != nil {
+			return inst, err
+		}
+		return c.applyState(inst, st), nil
+	}
 	var pid, pgid int
 	if err := withStateLocked(statePath(inst), func(st *State) error {
 		if i := runningTurn(st); i >= 0 {
@@ -452,6 +506,14 @@ func (c Controller) Interrupt(ctx context.Context, inst instance.Instance) (inst
 func (c Controller) Halt(ctx context.Context, inst instance.Instance, immediately bool, timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
+	}
+	if harnessarg.IsStream(inst.HarnessType) {
+		sig := syscall.SIGTERM
+		if immediately {
+			sig, timeout = syscall.SIGKILL, interruptGrace
+		}
+		_, err := c.stopStream(ctx, inst, sig, timeout, true)
+		return err
 	}
 	var pid, pgid int
 	if err := withStateLocked(statePath(inst), func(st *State) error {

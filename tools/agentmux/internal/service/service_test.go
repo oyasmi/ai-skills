@@ -1012,7 +1012,7 @@ func TestBuildCommandInjectsModelAndEffortPerHarness(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := buildCommand(config.ResolvedTemplate{
+			got, _, err := BuildCommand(config.ResolvedTemplate{
 				Name:        "role",
 				Command:     tc.command,
 				Model:       tc.model,
@@ -1036,7 +1036,7 @@ func TestBuildCommandInjectsModelAndEffortPerHarness(t *testing.T) {
 func TestInjectedCodexEffortPassesExecJSONCommandValidation(t *testing.T) {
 	t.Parallel()
 
-	command, err := buildCommand(config.ResolvedTemplate{
+	command, _, err := BuildCommand(config.ResolvedTemplate{
 		Name:        "reviewer",
 		Command:     "codex exec --sandbox read-only --skip-git-repo-check",
 		Model:       "gpt-5.6-luna",

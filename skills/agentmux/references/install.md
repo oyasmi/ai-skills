@@ -68,4 +68,6 @@ agentmux doctor --json
 
 ## 外部依赖
 
-运行时还需要按所选模板安装对应的外部 CLI；基于 tmux 的模板需要 `tmux`，结构化模板还需要 `claude`、`codex` 或 `pi`。`doctor` 的 `template:*` 检查项会逐个模板报告命令是否在 PATH 上；具体模板命令也可通过 `agentmux template list --json` 查看。
+运行时还需要按所选模板安装对应的外部 CLI；基于 tmux 的模板需要 `tmux`，结构化模板按 `harness_type` 需要 `claude`、`codex`、`pi`、`agy` 或原版 `cursor-agent`。`doctor` 的 `template:*` 检查项会逐个模板报告命令是否在 PATH 上；具体模板命令也可通过 `agentmux template list --json` 查看。
+
+更新二进制时保留现有 `config.yaml`。需要 Antigravity 或 Cursor 时，先检查本机 CLI 的 `--version` 和认证，再合并默认配置中的 `agy-scout` 或 `cursor-scout`。若 `cursor-agent --version` 显示 Grok Build，在 Cursor 模板的 `command` 中指定原版 Cursor CLI 的路径。

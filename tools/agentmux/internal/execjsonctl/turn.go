@@ -3,8 +3,10 @@ package execjsonctl
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 	"time"
 
@@ -51,7 +53,7 @@ func spawnTurn(scriptPath, cwd string, env map[string]string) (pid, pgid int, er
 	cmd.Env = envList(env)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
-		return 0, 0, apperr.Wrap("execjson_process_error", err, "start codex exec turn")
+		return 0, 0, apperr.Wrap("execjson_process_error", err, "start execjson turn")
 	}
 	go func() { _ = cmd.Wait() }()
 	pid = cmd.Process.Pid
@@ -82,10 +84,32 @@ func appendCommandLog(path, line string) {
 	_, _ = f.WriteString(time.Now().UTC().Format(time.RFC3339) + " " + line + "\n")
 }
 
+// procStart detects a zombie or a recycled PID on systems with Linux procfs.
+// On other systems the exit marker and signal-0 liveness are sufficient.
+func procStart(pid int) (string, bool) {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return "", false
+	}
+	end := strings.LastIndexByte(string(b), ')')
+	if end < 0 {
+		return "", false
+	}
+	fields := strings.Fields(string(b[end+1:]))
+	if len(fields) <= 19 {
+		return "", false
+	}
+	return fields[19], fields[0] == "Z" || fields[0] == "X"
+}
+
 // waitForExit blocks until the pid disappears or the deadline passes.
 func waitForExit(ctx context.Context, pid int, timeout time.Duration) {
+	waitUntilExit(ctx, func() bool { return processAlive(pid) }, timeout)
+}
+
+func waitUntilExit(ctx context.Context, alive func() bool, timeout time.Duration) {
 	deadline := time.Now().Add(timeout)
-	for processAlive(pid) && time.Now().Before(deadline) {
+	for alive() && time.Now().Before(deadline) {
 		if err := sleepPoll(ctx, 50*time.Millisecond); err != nil {
 			return
 		}

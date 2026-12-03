@@ -13,6 +13,7 @@ import (
 	"github.com/oyasmi/ai-skills/tools/agentmux/internal/apperr"
 	"github.com/oyasmi/ai-skills/tools/agentmux/internal/capture"
 	"github.com/oyasmi/ai-skills/tools/agentmux/internal/config"
+	"github.com/oyasmi/ai-skills/tools/agentmux/internal/harnessarg"
 	"github.com/oyasmi/ai-skills/tools/agentmux/internal/output"
 	"github.com/oyasmi/ai-skills/tools/agentmux/internal/service"
 )
@@ -242,6 +243,11 @@ func dispatch(ctx context.Context, svc service.Service, jsonMode bool, args []st
 			fmt.Fprintln(stdout)
 		}
 		fmt.Fprintf(stderr, "instance: %s\n", res.Instance.Name)
+		if harnessarg.IsStream(res.Instance.HarnessType) && !res.TimedOut {
+			if reason, _ := res.Snapshot.Extra["last_error"].(string); reason != "" {
+				fmt.Fprintf(stderr, "turn: %s\n", reason)
+			}
+		}
 		for _, w := range res.Warnings {
 			fmt.Fprintf(stderr, "warning: %s\n", w)
 		}

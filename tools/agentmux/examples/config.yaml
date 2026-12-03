@@ -303,6 +303,22 @@ templates:
     prompt: ""
     cwd: .
 
+  agy-scout:
+    description: |
+      使用 Antigravity CLI 调查代码、定位事实并返回证据。适用于无需改文件的任务；
+      工具权限由 agy 的本机设置控制，结果中可能包含被拒绝的操作。
+    command: agy
+    harness_type: antigravity-cli
+    system_prompt: 只调查并报告结论，引用实际读到的路径和行号。不要修改文件。
+
+  cursor-scout:
+    description: |
+      使用 Cursor CLI 的 ask 模式调查仓库，返回行为说明和代码路径。
+      需要写入时使用单独配置且已获授权的实现角色。
+    command: cursor-agent --mode ask
+    harness_type: cursor-cli
+    system_prompt: 只调查并报告结论，引用实际读到的路径和行号。不要修改文件。
+
   # 唯一一个按 harness 而不是按角色命名的模板：人要旁观、接管或调试终端时用它，
   # 只有这种场景值得付 TUI 的代价（启动提示、按键、状态推断都更脆弱）。
   claude-code-tui:

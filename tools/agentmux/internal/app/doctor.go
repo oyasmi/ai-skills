@@ -188,6 +188,21 @@ func checkTemplates(cfg config.Config) []doctorCheck {
 			continue
 		}
 		fields := strings.Fields(rt.Command)
+		var warnings []string
+		if harnessarg.IsStream(rt.HarnessType) {
+			cwd, err := config.ExpandPath(rt.CWD)
+			if err != nil {
+				checks = append(checks, doctorCheck{"template:" + name, "fail", err.Error()})
+				continue
+			}
+			cmd, notes, err := service.BuildCommand(rt, cwd, name)
+			if err != nil {
+				checks = append(checks, doctorCheck{"template:" + name, "fail", err.Error()})
+				continue
+			}
+			fields, _ = harnessarg.StreamArgs(cmd)
+			warnings = notes
+		}
 		if len(fields) == 0 {
 			checks = append(checks, doctorCheck{"template:" + name, "fail", "resolved command is empty"})
 			continue
@@ -200,9 +215,11 @@ func checkTemplates(cfg config.Config) []doctorCheck {
 		// A role whose model or effort its harness cannot express would run at
 		// the CLI's default and look configured. Say so here rather than letting
 		// the first summon discover it.
-		if _, err := harnessarg.Flags(rt.HarnessType, rt.Command, rt.Model, rt.Effort); err != nil {
-			checks = append(checks, doctorCheck{"template:" + name, "fail", err.Error()})
-			continue
+		if !harnessarg.IsStream(rt.HarnessType) {
+			if _, err := harnessarg.Flags(rt.HarnessType, rt.Command, rt.Model, rt.Effort); err != nil {
+				checks = append(checks, doctorCheck{"template:" + name, "fail", err.Error()})
+				continue
+			}
 		}
 		detail := fmt.Sprintf("%s (harness=%s)", bin, rt.HarnessType)
 		if rt.Effort != "" {
@@ -210,7 +227,12 @@ func checkTemplates(cfg config.Config) []doctorCheck {
 				detail += fmt.Sprintf("; effort %s clamps to %q on this harness", rt.Effort, value)
 			}
 		}
-		checks = append(checks, doctorCheck{"template:" + name, "ok", detail})
+		status := "ok"
+		if len(warnings) > 0 {
+			status = "warn"
+			detail += "; " + strings.Join(warnings, "; ")
+		}
+		checks = append(checks, doctorCheck{"template:" + name, status, detail})
 	}
 	return checks
 }

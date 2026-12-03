@@ -7,6 +7,7 @@ import (
 
 	"github.com/oyasmi/ai-skills/tools/agentmux/internal/capture"
 	"github.com/oyasmi/ai-skills/tools/agentmux/internal/execjsonctl"
+	"github.com/oyasmi/ai-skills/tools/agentmux/internal/harnessarg"
 	"github.com/oyasmi/ai-skills/tools/agentmux/internal/instance"
 	"github.com/oyasmi/ai-skills/tools/agentmux/internal/ndjsonctl"
 	"github.com/oyasmi/ai-skills/tools/agentmux/internal/rpcctl"
@@ -41,7 +42,7 @@ func (s Service) harnessFor(inst instance.Instance) (harness, bool) {
 	switch inst.HarnessType {
 	case ndjsonctl.HarnessType:
 		return s.NDJSON, true
-	case execjsonctl.HarnessType:
+	case execjsonctl.HarnessType, harnessarg.Antigravity, harnessarg.Cursor:
 		return s.Codex, true
 	case rpcctl.HarnessType:
 		return s.PI, true
@@ -59,6 +60,8 @@ func HarnessTypes() []string {
 		geminiCLIHarnessType,
 		ndjsonctl.HarnessType,
 		execjsonctl.HarnessType,
+		harnessarg.Antigravity,
+		harnessarg.Cursor,
 		rpcctl.HarnessType,
 	}
 }
@@ -68,7 +71,7 @@ func HarnessTypes() []string {
 // meaningful: a structured instance has no screen, cursor or pane title.
 func IsStructuredHarness(harnessType string) bool {
 	switch harnessType {
-	case ndjsonctl.HarnessType, execjsonctl.HarnessType, rpcctl.HarnessType:
+	case ndjsonctl.HarnessType, execjsonctl.HarnessType, rpcctl.HarnessType, harnessarg.Antigravity, harnessarg.Cursor:
 		return true
 	default:
 		return false

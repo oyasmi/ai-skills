@@ -44,7 +44,7 @@ type Instance struct {
 	PiSessionID     string            `json:"pi_session_id,omitempty"`
 	TransportDir    string            `json:"transport_dir,omitempty"`
 	// ProcessID is the long-lived harness process for claude-code-ndjson, but
-	// only the currently running turn for codex-cli-execjson, where it is 0
+	// only the currently running turn for execjson harnesses, where it is 0
 	// between turns. A dead ProcessID never implies a dead execjson instance.
 	ProcessID      int       `json:"process_id,omitempty"`
 	ProcessGroupID int       `json:"process_group_id,omitempty"`

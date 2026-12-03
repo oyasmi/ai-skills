@@ -2,7 +2,7 @@
 
 ## 1. 目标
 
-`agentmux` 是一个面向 AI Agent 的 coding-agent harness 多路复用器（multiplexer）。本文档聚焦其中基于 `tmux` 的 TUI harness 运行时，让上层编排器可以稳定地创建、复用、观察和驱动 TUI/CLI Agent 实例；结构化 harness（NDJSON、execjson 等，不依赖 tmux）的设计见对应的 `*-transport-design.md`。
+`agentmux` 是一个面向 AI Agent 的 coding-agent harness 多路复用器（multiplexer）。本文档聚焦其中基于 `tmux` 的 TUI harness 运行时，让上层编排器可以稳定地创建、复用、观察和驱动 TUI/CLI Agent 实例；结构化 harness（NDJSON、execjson 等，不依赖 tmux）的设计见对应的 `*-transport-design.md`。每轮独立进程的 Codex、Antigravity 和 Cursor 见 [execjson transport](execjson-transport-design.md)。
 
 核心目标：
 

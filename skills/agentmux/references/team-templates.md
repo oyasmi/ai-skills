@@ -197,7 +197,7 @@ scout:  为任意角色快速补充一个有证据的事实
 可复制样例位于 [`assets/development-team.yaml`](../assets/development-team.yaml)。它是可运行的起点，不是针对每台机器的最终配置。
 
 1. 先备份现有 `~/.config/agentmux/config.yaml`，再将样例中需要的模板合并进去。
-2. 将 `command`、`model` 和 `effort` 改成本机可用的 CLI、模型与成本档位。
+2. 将 `command`、`model` 和 `effort` 改成本机可用的 CLI、模型与成本档位。切换到 Antigravity 或 Cursor 时，按 [harness 差异参考](harness.md#antigravity-与-cursor) 校准命令前缀和角色所需权限。
 3. 运行 `agentmux doctor --json`，解决配置、CLI 路径和档位夹取问题。
 4. 运行 `agentmux template list --json`，从上层助手视角阅读所有 `description`，检查选角路由是否清晰。
 5. 用一组真实任务校准：一个小实现、一个模糊方案、一个实际运行验收、一个数据分析和一个最终交付。

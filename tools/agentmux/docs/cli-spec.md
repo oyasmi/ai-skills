@@ -330,6 +330,8 @@ JSON 示例：
 | --- | --- | --- |
 | `claude-code`、`claude-code-ndjson` | `--model <值>` | `--effort <值>` |
 | `codex-cli`、`codex-cli-execjson` | `--model <值>` | `-c model_reasoning_effort=<值>` |
+| `antigravity-cli` | `--model <值>` | `--effort <值>` |
+| `cursor-cli` | `--model <值>` | 向注入的模型 ID 附加 `[effort=<值>]` |
 | `pi-rpc` | `--model <值>` | `--thinking <值>` |
 | `gemini-cli` | `--model <值>` | 不支持，设置即报 `invalid_arguments` |
 
@@ -521,7 +523,7 @@ agentmux prompt <instance-name> [flags]
 
 `--wait-if-busy`：
 
-1. 若实例当前 `busy`，发送前先在给定预算内等待它把当前工作收尾，跨 `claude-code-ndjson`（原本会排队）、`codex-cli-execjson`（原本会报 `execjson_instance_busy`）、`pi-rpc`（原本会排队）三种结构化 harness 统一为同一种行为
+1. 若实例当前 `busy`，发送前先在给定预算内等待它把当前工作收尾。结构化 harness 中，Claude 与 Pi 默认支持排队，Codex execjson、Antigravity 与 Cursor 默认返回 `execjson_instance_busy`。设置等待预算后，各 harness 都在当前工作结束后才发送。
 2. `data.queued_ms` 报告这次等待实际花费的时间
 3. 预算耗尽仍未空闲则返回 `instance_busy`，不发送
 4. 不传或传 `0` 时完全跳过这一步，等价于历史行为（立即尝试发送，busy 时的结果由各 harness 自己的语义决定）
@@ -642,6 +644,8 @@ JSON 示例：
 ```
 
 ---
+
+Antigravity 与 Cursor 的 `capture --json` 还提供 `session_id`（外部 CLI 会话 ID）、`resume_available`、`turn_state`、`last_error`、`usage_known`、`cost_known` 和 `malformed_event_count`。客户端退出后可读到 `exit_code`；有工具事件时可读到 `progress` 与 `execution`。Antigravity 的 JSON Schema 输出作为 `structured_output` 返回。相同的结果字段可通过同步 `run --json` 或 `wait --collect --json` 读取。调用成功的 `ok: true` 需和 `turn_state` 一起判断。
 
 ## 4.7 `wait`
 
@@ -898,7 +902,7 @@ JSON 示例：
     "build_time": "2026-04-01T08:00:00+08:00",
     "binary_path": "/home/me/.local/bin/agentmux",
     "commands": ["template list", "list", "summon", "run", "inspect", "prompt", "capture", "logs", "wait", "attach", "halt", "doctor", "version"],
-    "harness_types": ["claude-code", "codex-cli", "gemini-cli", "claude-code-ndjson", "codex-cli-execjson", "pi-rpc"],
+    "harness_types": ["claude-code", "codex-cli", "gemini-cli", "claude-code-ndjson", "codex-cli-execjson", "antigravity-cli", "cursor-cli", "pi-rpc"],
     "features": ["run", "doctor", "version-provenance", "run-wait-if-busy", "wait-multi", "wait-timeout-ok", "wait-observability", "prompt-ack", "capture-since", "capture-raw", "lean-capture", "capture-new-cursor", "run-detach", "wait-collect", "logs-follow", "cwd-shared-warning", "tombstones", "role-effort"]
   }
 }
@@ -989,12 +993,13 @@ JSON 示例：
 3. `ndjson_process_error`
 4. `ndjson_state_error`
 
-### 5.4 `codex-cli-execjson`
+### 5.4 Execjson（Codex、Antigravity、Cursor）
 
 1. `execjson_parse_error`
 2. `execjson_process_error`
 3. `execjson_state_error`
-4. `execjson_instance_busy` — 实例正在执行一个 turn 时再次 `prompt`。codex 无法向执行中的 turn 追加输入，调用方应先 `wait` 再原样重发。
+4. `execjson_instance_busy` — 实例正在执行一个 turn 时再次 `prompt`。调用方应先 `wait` 再原样重发。
+5. `execjson_resume_unavailable` — Antigravity/Cursor 无法安全续接。检查 `resume_error`，用新实例从必要上下文开始。
 
 ### 5.5 `pi-rpc`
 

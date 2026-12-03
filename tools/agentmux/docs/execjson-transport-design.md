@@ -1,4 +1,4 @@
-# codex-cli-execjson Transport 设计文档
+# Execjson transport 设计文档
 
 ## 0. 定位
 
@@ -691,3 +691,22 @@ PR 1–2 是给 execjson 腾地方，本身不引入新功能，可以先合。
 2. `file_change` / `mcp_tool_call` / `todo_list` 的 item 字段形状（未触发，归一化先保 `raw`）。`mcp_tool_call` 的工具名字段猜测为 `server`+`tool`/`name`，需实测校正。
 3. `codex exec` 收到 SIGTERM 时是否会正常落盘 session；若不会，`halt` 后的 `thread_id` 可能不可 resume。（`halt` 会删除 registry 记录，实践中很少再 resume，优先级低。）
 4. 默认模板不传 `--model`：可用模型取决于账号与套餐（本机 ChatGPT 账号下 `gpt-5.1-codex` / `gpt-5.3-codex` 均被拒），交由 codex 自身配置决定更稳。
+
+## Antigravity 与 Cursor stream-json
+
+两个 harness 复用 `internal/execjsonctl` 的 registry 分流、transport 目录、每轮启动脚本、输入文件、进程组和状态锁。模板前缀按字面参数解析并重新引用，模板占位符只在参数内展开。`inspect.data.command` 显示模型和档位展开后的命令前缀；执行时追加的协议与续接参数写在 `command.log` 和 `turns/*.run.sh`。首轮没有预设会话 ID。首次提供给一个 CLI 会话的 stdin 文本含 `[SYSTEM]` 和 `[USER]`；启动失败且 CLI 尚未返回会话 ID 时，重试仍携带角色指令。
+
+| harness | I/O | 会话标识 | 终局 |
+| --- | --- | --- | --- |
+| `antigravity-cli` | `agy --output-format stream-json`，stdin 为普通文本 | `init`、`step_update` 或 `result` 的父会话 `conversation_id`；续接用 `--conversation=<id>` | `event: result` 内 `status: SUCCESS`，且 `finished_reason` 为空 |
+| `cursor-cli` | `cursor-agent -p --output-format stream-json --trust`，stdin 为普通文本 | 协议帧的 `session_id`；续接用 `--resume=<id>` | `type: result` 成功，`is_error` 不能为 true；旧版本缺省 subtype 时需有结果或明确的错误标志 |
+
+- `summon` 只准备 transport。活跃 turn 持有短进程，`prompt` 并发提交返回 `execjson_instance_busy`。进程退出后统一结算；退出码单独存为 `exit_code`，协议终局决定任务成功与否，退出码 0 也可能伴随缺失终局的失败。
+- 状态记录每轮 stdout 和 stderr 起点，以及启动时传入的会话 ID。使用这些边界恢复，无需常驻调度进程。Unix 上中断和 halt 向进程组发信号，结算完成前阻止新 turn。Linux 还能用 procfs 判断僵尸和 PID 复用。
+- 续接时任一明确报告的不同会话 ID 都使 turn 失败。Antigravity 可能在原对话不存在时悄悄新建会话，因此其成功终局还需确认预期父会话 ID。子 Agent 的 ID 不参与校验。失配后保留原 ID 供诊断，`resume_available` 为 false，后续 `prompt` 返回 `execjson_resume_unavailable`。同名停止实例仅能在同 harness、同模板、同 cwd、启动配置一致且会话仍可续接时恢复。恢复使用新 transport 和新读游标。
+- Cursor 取最后一条完整 assistant 文本，其次取 result 文本。增量文本只作为终局缺失时的备选。Antigravity 按 `step_index` 归并文本，以终局 `response` 为主；当它把多个完整 step 无分隔地拼在一起时修补换行；只有结构化结果时将其作为文本输出。
+- Antigravity 首轮优先取有效的 `result.usage`。续接时它是累计用量，仅取本轮各 step 的最后一个非零快照；看见多个不同的 user input step 时放弃从 step 推断用量。`output_tokens` 已含 `reasoning_output_tokens`，`cache_read_input_tokens` 也已含在输入用量内。Cursor 的用量和成本未知，兼容的数值结构保留零值，另有 `usage_known` 和 `cost_known`。
+- 正在写入的尾帧留在原游标，进程退出后可读取合法的无换行结尾。损坏的帧记入 `malformed_event_count`，其余帧继续处理。原始 stdout 和每轮 prompt 保存在 transport。缺失终局时从同一轮 stdout 提取部分文本和错误，必要时回退到该轮 stderr 的尾部。
+- `capture --json`、同步 `run --json` 和完成后的 `wait --collect --json` 带出 `turn_state`、`last_error`、`session_id`、`resume_available`。读到工具步骤时可带 `progress` 和 `execution`（工具数、命令预览及可识别的退出状态、尝试编辑的路径、拒绝动作）。这些字段描述 CLI 报告的行为；验收写入应直接检查工作树。普通 trace 省略原始工具参数，`--raw` 可读完整帧。`capture --since/--new` 只返回增量事件；同一 turn 的文本仍聚合到当前读取位置。
+
+Antigravity 的事件和命令参数可参见 [官方 headless 文档](https://antigravity.google/docs/cli/headless/)；Cursor 的 stream-json 语义以 Pipiclaw spec 066、协议测试与原版 Cursor CLI 帮助为准。

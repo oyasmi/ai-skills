@@ -73,6 +73,9 @@ func renderLogBatch(w io.Writer, snap capture.Snapshot) {
 		return
 	}
 	for _, message := range messages {
+		if message.ContentType == "replay" {
+			continue
+		}
 		label := logLabel(message)
 		text := strings.TrimRight(message.Text, "\n")
 		if text == "" && len(message.Input) > 0 {

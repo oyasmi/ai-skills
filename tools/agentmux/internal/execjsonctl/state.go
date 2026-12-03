@@ -26,16 +26,19 @@ const (
 )
 
 type Turn struct {
-	Index       int       `json:"index"`
-	StartedAt   time.Time `json:"started_at"`
-	EndedAt     time.Time `json:"ended_at,omitempty"`
-	StartOffset int64     `json:"start_offset"`
-	EndOffset   int64     `json:"end_offset,omitempty"`
-	PID         int       `json:"pid,omitempty"`
-	PGID        int       `json:"pgid,omitempty"`
-	State       TurnState `json:"state"`
-	ExitCode    *int      `json:"exit_code,omitempty"`
-	Error       string    `json:"error,omitempty"`
+	Index        int       `json:"index"`
+	StartedAt    time.Time `json:"started_at"`
+	EndedAt      time.Time `json:"ended_at,omitempty"`
+	StartOffset  int64     `json:"start_offset"`
+	EndOffset    int64     `json:"end_offset,omitempty"`
+	PID          int       `json:"pid,omitempty"`
+	PGID         int       `json:"pgid,omitempty"`
+	ResumeID     string    `json:"resume_id,omitempty"`
+	StderrOffset int64     `json:"stderr_offset,omitempty"`
+	ProcessStart string    `json:"process_start,omitempty"`
+	State        TurnState `json:"state"`
+	ExitCode     *int      `json:"exit_code,omitempty"`
+	Error        string    `json:"error,omitempty"`
 }
 
 type State struct {
@@ -45,6 +48,7 @@ type State struct {
 	StartedAt       time.Time `json:"started_at"`
 	LastReadOffset  int64     `json:"last_read_offset"`
 	ResumeAvailable bool      `json:"resume_available"`
+	ResumeError     string    `json:"resume_error,omitempty"`
 	Turns           []Turn    `json:"turns"`
 
 	TotalTurns                 int   `json:"total_turns"`

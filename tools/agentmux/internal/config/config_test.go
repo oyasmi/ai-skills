@@ -249,3 +249,29 @@ func TestEnsureDefaultConfigWritesPrivateFile(t *testing.T) {
 		t.Fatalf("expected config mode 0600, got %#o", mode)
 	}
 }
+
+func TestStreamTemplatesInDefaultAndInstallConfig(t *testing.T) {
+	t.Parallel()
+
+	for _, load := range []func() (Config, error){
+		func() (Config, error) { return loadBytes([]byte(DefaultConfigYAML), "embedded defaults") },
+		func() (Config, error) { return Load("../../examples/config.yaml") },
+	} {
+		cfg, err := load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, want := range map[string][2]string{
+			"agy-scout":    {"antigravity-cli", "agy"},
+			"cursor-scout": {"cursor-cli", "cursor-agent --mode ask"},
+		} {
+			resolved, err := Resolve(cfg, name, Override{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resolved.HarnessType != want[0] || resolved.Command != want[1] || resolved.Model != "" || resolved.Effort != "" {
+				t.Fatalf("%s: %+v", name, resolved)
+			}
+		}
+	}
+}
