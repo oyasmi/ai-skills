@@ -117,7 +117,7 @@ func (s Service) WaitMany(ctx context.Context, names []string, stableMS, timeout
 			if !out.Done || out.ErrorCode != "" {
 				continue
 			}
-			inst, snap, err := s.Capture(ctx, out.Name, capture.Options{History: -1, Scope: capture.ScopeCurrent})
+			inst, snap, err := s.capture(ctx, out.Name, capture.Options{History: -1, Scope: capture.ScopeCurrent}, &out.Instance)
 			if err != nil {
 				out.ErrorCode = apperr.Code(err)
 				out.Error = "collect: " + err.Error()

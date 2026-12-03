@@ -384,7 +384,7 @@ agentmux run --template <template-name> (--prompt <text> | --prompt-file <path> 
 行为：
 
 1. 等价于「`summon`（不带 prompt）→ 若复用到忙实例则在 `--timeout` 预算内等待 → `prompt` → `wait` → `capture`」，但只有一次调用、一个退出码、一份载荷
-2. 同名实例存在时复用，因此重复 `run` 会在同一会话里继续
+2. 同名实例存在时复用，因此重复 `run` 会在同一会话里继续。等待、收集和清理按启动时的会话及已发送的 turn 校验。并发替换时返回 `instance_changed`；若替换发生在 `run` 已取得结果后，仅取消默认清理并报告 warning
 3. 复用到的实例仍在忙时，不会立刻报错或把新任务和旧任务的输出混在一起：先在 `--timeout` 预算内等旧任务收尾，花掉的时间通过 `data.queued_ms` 报告；预算耗尽仍未空闲则返回 `instance_busy`
 4. prompt 发送之后再超时不是失败：agent 继续工作，返回 `data.timed_out: true` 和当前已产出的内容，调用方可以再 `wait`
 5. 新建实例的同步 run 在最终 capture 后默认清理并留下 tombstone；需要继续追加指令时使用 `--keep`
@@ -598,15 +598,15 @@ agentmux capture <instance-name> [--scope current|session] [--history <limit>] [
 2. TUI harness 下，`current` 表示当前屏幕，`--history` 表示向上抓取的历史行数
 3. 结构化 harness 下，`current` 表示当前或最近 turn，`session` 表示整段已记录会话，`--history` 表示归一化消息数量限制
 4. 调用后立即返回当前可解析内容，不承担等待职责
-5. 结构化 harness 默认**不**返回 `messages`：`data.content` 已经是答案，逐事件轨迹只在明确请求时才构建。`--trace`、`--raw`、显式 `--history`、`--since`、`--new` 中任意一个都会带回 `messages`，未指定条数时限 `20` 条，`--history 0` 表示不限制
+5. 结构化 harness 默认**不**返回 `messages`：`data.content` 已经是答案，逐事件轨迹只在明确请求时才构建。`--trace`、`--raw`、显式 `--history`、`--since`、`--new` 中任意一个都会带回 `messages`，普通 trace 未指定条数时限 `20` 条，`--history 0` 表示不限制。增量读取（`--new`、`--since`）省略 `--history` 或指定 `--history 0`
 6. `messages` 默认不返回协议原始事件：`messages[].raw` 被移除，过长的 `text` 与 `input` 会被截断
-7. `--raw` 恢复完整保真度，用于调试；完整事件流始终保存在实例的 `output.jsonl`
+7. `--raw` 恢复完整保真度，用于调试；完整事件流保存在实例 transport；Antigravity/Cursor 的新 turn 各自写入 `turns/stream-*.stdout`
 8. 结构化 harness 不返回 `cursor_x`、`cursor_y`、`width`、`height`、`pane_title` 这些屏幕字段；只有在 `messages` 被返回时才附带 `messages_limit`
 
 增量读取：
 
-1. 每次结构化 `capture` 都返回 `data.next_cursor`
-2. 把它作为下次的 `--since`，只会返回此后新产生的内容，用于低成本地观察长任务；或者直接用 `--new`，让 agentmux 自己记账，不用来回传递游标
+1. 每次结构化 `capture` 都返回 `data.next_cursor`。新游标携带会话归属，实例重建后不能用于新会话。旧版数字游标仍按字节偏移兼容
+2. 把它作为下次的 `--since`，只会返回此后新产生的内容，用于低成本地观察长任务。首次 `--new` 从该会话的记录开头读取，后续沿用 agentmux 保存的游标
 3. `--since`/`--new` 覆盖 `--scope`，且不受默认消息条数上限约束，因为增量本身就是有界的
 4. 没有新内容时返回空 `messages` 且 `next_cursor` 不变
 5. `--since` 的 cursor 对调用方不透明，只能原样回传工具给出的值；`--new` 完全不需要调用方持有 cursor

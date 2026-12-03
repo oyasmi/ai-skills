@@ -45,10 +45,18 @@ func signalGroup(pgid int, sig syscall.Signal) error {
 // agentmux CLI invocation that created it, so it gets its own session and
 // process group; the group is also what halt/interrupt signal, because the npm
 // `codex` entrypoint is a node shim that forks the real binary.
-func spawnTurn(scriptPath, cwd string, env map[string]string, stream bool) (Turn, error) {
+func spawnTurn(scriptPath, cwd string, env []string, stream bool, cursorFiles ...string) (Turn, error) {
 	cmd := exec.Command("/bin/sh", scriptPath)
+	if len(cursorFiles) == 2 {
+		binary, err := os.Executable()
+		if err != nil {
+			return Turn{}, apperr.Wrap("execjson_process_error", err, "locate Cursor stream writer")
+		}
+		cmd = exec.Command(binary, cursorWriterArg, scriptPath, cursorFiles[0], cursorFiles[1])
+		env = append(env, "AGENTMUX_CURSOR_WRITER=1")
+	}
 	cmd.Dir = cwd
-	cmd.Env = envList(env)
+	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		return Turn{}, apperr.Wrap("execjson_process_error", err, "start execjson turn")

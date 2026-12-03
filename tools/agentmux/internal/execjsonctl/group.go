@@ -55,7 +55,7 @@ func streamGroupAlive(turn Turn) bool {
 		if leader.group == turn.PGID && liveProcessState(leader.state) {
 			return true
 		}
-		if alive, ok := linuxGroupSnapshot(turn.PGID); ok {
+		if alive, ok := linuxGroupSnapshot(turn.PGID, 0); ok {
 			if alive {
 				return true
 			}
@@ -65,35 +65,38 @@ func streamGroupAlive(turn Turn) bool {
 			if err := syscall.Kill(-turn.PGID, 0); err == syscall.ESRCH {
 				return false
 			}
-			if alive, ok := linuxGroupSnapshot(turn.PGID); ok {
+			if alive, ok := linuxGroupSnapshot(turn.PGID, 0); ok {
 				return alive
 			}
 		}
 	}
 	// Darwin lacks procfs. Filter zombies using the native process table.
-	// If the table is unavailable, conservatively retain a signalable group.
-	b, err := exec.Command("/bin/ps", "-e", "-o", "pgid=", "-o", "stat=").Output()
-	if err != nil {
-		return true
-	}
-	pgid := strconv.Itoa(turn.PGID)
-	for _, line := range strings.Split(string(b), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) >= 2 && fields[0] == pgid && liveProcessState(fields[1]) {
-			return true
-		}
-	}
-	return false
+	alive, available := groupProcessTable(turn.PGID, 0)
+	return alive || !available
 }
 
-func linuxGroupSnapshot(pgid int) (alive, available bool) {
+func groupProcessTable(pgid, excludePID int) (alive, available bool) {
+	b, err := exec.Command("/bin/ps", "-e", "-o", "pid=", "-o", "pgid=", "-o", "stat=").Output()
+	if err != nil {
+		return false, false
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 3 && fields[0] != strconv.Itoa(excludePID) && fields[1] == strconv.Itoa(pgid) && liveProcessState(fields[2]) {
+			return true, true
+		}
+	}
+	return false, true
+}
+
+func linuxGroupSnapshot(pgid, excludePID int) (alive, available bool) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return false, false
 	}
 	for _, entry := range entries {
 		pid, err := strconv.Atoi(entry.Name())
-		if err != nil {
+		if err != nil || pid == excludePID {
 			continue
 		}
 		proc := readProcEntry(pid)

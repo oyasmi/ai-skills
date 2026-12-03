@@ -117,15 +117,23 @@ func buildTurnCommand(prefix, threadID string) string {
 // writeRunScript emits the per-turn launcher. It deliberately does not `exec`
 // the command: the shell stays alive to record the exit code, which is the only
 // way to tell "crashed before emitting turn.failed" from "still running".
-func writeRunScript(dir, path, command string, turn int) error {
+func writeRunScript(dir, path, command string, turn int, streamID string, filtered bool) error {
+	stdout, stderr, exit := outputJSONLName, stderrLogName, fmt.Sprintf("turns/%03d.exit", turn)
+	if streamID != "" {
+		stdout, stderr, exit = "turns/"+streamID+".stdout", "turns/"+streamID+".stderr", "turns/"+streamID+".exit"
+	}
+	redirect := fmt.Sprintf(` >> "$DIR/%s" 2>> "$DIR/%s"`, stdout, stderr)
+	if filtered {
+		redirect = ""
+	}
 	script := fmt.Sprintf(`#!/bin/sh
-set -u
+set -u; umask 077
 DIR=%s
-%s < "$DIR/turns/%03d.prompt" >> "$DIR/%s" 2>> "$DIR/%s"
+%s < "$DIR/turns/%03d.prompt"%s
 code=$?
-printf '%%s' "$code" > "$DIR/turns/%03d.exit"
+printf '%%s' "$code" > "$DIR/%s"
 exit "$code"
-`, shellQuote(dir), command, turn, outputJSONLName, stderrLogName, turn)
+`, shellQuote(dir), command, turn, redirect, exit)
 	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
 		return apperr.Wrap("execjson_process_error", err, "write run script")
 	}

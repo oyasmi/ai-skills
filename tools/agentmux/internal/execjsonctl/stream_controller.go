@@ -14,9 +14,18 @@ import (
 	"github.com/oyasmi/ai-skills/tools/agentmux/internal/instance"
 )
 
-func streamTurn(f *os.File, turn Turn, end, from int64, trace bool, harness string) (streamOutcome, error) {
-	return parseStream(io.NewSectionReader(f, turn.StartOffset, max(0, end-turn.StartOffset)), turn.StartOffset, from,
-		turn.State == TurnRunning, trace, harness, turn.ResumeID)
+func streamTurn(inst instance.Instance, turn Turn, end, from int64, trace bool) (streamOutcome, error) {
+	f, err := os.Open(turnOutputPath(inst, turn))
+	if err != nil {
+		return streamOutcome{}, err
+	}
+	defer f.Close()
+	offset := turn.StartOffset
+	if turn.StreamID != "" {
+		offset = 0
+	}
+	return parseStream(io.NewSectionReader(f, offset, max(0, end-turn.StartOffset)), turn.StartOffset, from,
+		turn.State == TurnRunning, trace, inst.HarnessType, turn.ResumeID)
 }
 
 func (c Controller) captureStream(inst instance.Instance, opts capture.Options) (capture.Snapshot, error) {
@@ -27,7 +36,9 @@ func (c Controller) captureStream(inst instance.Instance, opts capture.Options) 
 		st = *locked
 		// Pair the file boundary and turn list under the lock so a new prompt
 		// cannot append a different turn to this snapshot's active range.
-		size = fileSize(outputPath(inst))
+		if i := runningTurn(locked); i >= 0 {
+			size = turnOutputEnd(inst, locked.Turns[i])
+		}
 		return nil
 	}); err != nil {
 		return capture.Snapshot{}, err
@@ -41,11 +52,6 @@ func (c Controller) captureStream(inst instance.Instance, opts capture.Options) 
 	if err != nil {
 		return capture.Snapshot{}, err
 	}
-	f, err := os.Open(outputPath(inst))
-	if err != nil {
-		return capture.Snapshot{}, apperr.Wrap("execjson_parse_error", err, "open output")
-	}
-	defer f.Close()
 
 	var latest streamOutcome
 	var execution capture.Execution
@@ -67,7 +73,7 @@ func (c Controller) captureStream(inst instance.Instance, opts capture.Options) 
 		if opts.Since != "" && end <= from {
 			continue
 		}
-		out, err := streamTurn(f, turn, end, from, opts.Trace, inst.HarnessType)
+		out, err := streamTurn(inst, turn, end, from, opts.Trace)
 		if err != nil {
 			return capture.Snapshot{}, apperr.Wrap("execjson_parse_error", err, "read stream for turn %d", turn.Index)
 		}
@@ -146,16 +152,11 @@ func (c Controller) captureStream(inst instance.Instance, opts capture.Options) 
 func (c Controller) finalizeStream(inst instance.Instance, st *State, i int, cancelled bool) {
 	t := &st.Turns[i]
 	t.EndedAt = nowUTC()
-	t.EndOffset = fileSize(outputPath(inst))
-	t.ExitCode = readExitCode(exitCodePath(inst.TransportDir, t.Index))
-	f, err := os.Open(outputPath(inst))
-	var out streamOutcome
-	if err == nil {
-		ended := *t
-		ended.State = TurnCompleted // drain any unterminated final line
-		out, err = streamTurn(f, ended, t.EndOffset, t.StartOffset, false, inst.HarnessType)
-		_ = f.Close()
-	}
+	t.EndOffset = turnOutputEnd(inst, *t)
+	t.ExitCode = readExitCode(turnExitPath(inst, *t))
+	ended := *t
+	ended.State = TurnCompleted // drain any unterminated final line
+	out, err := streamTurn(inst, ended, t.EndOffset, t.StartOffset, false)
 	if out.resumeIssue != "" {
 		st.ResumeAvailable = false
 		st.ResumeError = out.resumeIssue
@@ -183,7 +184,7 @@ func (c Controller) finalizeStream(inst instance.Instance, st *State, i int, can
 		}
 		if out.error != "" {
 			t.Error += ": " + out.error
-		} else if stderr := tailFileFrom(stderrPath(inst), t.StderrOffset, 2048); stderr != "" {
+		} else if stderr := tailFileFrom(turnStderrPath(inst, *t), t.StderrOffset, 2048); stderr != "" {
 			t.Error += ": " + stderr
 		}
 	}

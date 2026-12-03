@@ -68,7 +68,8 @@ type Instance struct {
 	// ReadCursor is where `capture --new` last left off on a structured
 	// harness, so watching a long run does not require the caller to track a
 	// cursor across calls by hand. Empty means nothing has been read yet.
-	ReadCursor string `json:"read_cursor,omitempty"`
+	ReadCursor       string `json:"read_cursor,omitempty"`
+	PromptGeneration uint64 `json:"prompt_generation,omitempty"`
 }
 
 type Registry struct {
@@ -76,7 +77,17 @@ type Registry struct {
 }
 
 func Load(path string) (Registry, error) {
-	return loadUnlocked(path)
+	r, err := loadUnlocked(path)
+	if err != nil {
+		return r, err
+	}
+	for name, inst := range r.Instances {
+		if inst.HarnessType == harnessarg.Cursor {
+			inst.Command = harnessarg.RedactStoredCursorAuth(inst.Command, inst.Env)
+			r.Instances[name] = inst
+		}
+	}
+	return r, nil
 }
 
 func loadUnlocked(path string) (Registry, error) {
@@ -94,12 +105,7 @@ func loadUnlocked(path string) (Registry, error) {
 	if r.Instances == nil {
 		r.Instances = map[string]Instance{}
 	}
-	for name, inst := range r.Instances {
-		if inst.HarnessType == harnessarg.Cursor {
-			inst.Command = harnessarg.RedactStoredCursorAuth(inst.Command, inst.Env)
-			r.Instances[name] = inst
-		}
-	}
+
 	return r, nil
 }
 
@@ -160,8 +166,8 @@ func WithLocked(path string, fn func(*Registry) error) error {
 	if err != nil {
 		return err
 	}
-	if reg.Instances == nil {
-		reg.Instances = map[string]Instance{}
+	if err := migrateCursorAuth(path, reg); err != nil {
+		return apperr.Wrap("registry_io_error", err, "sanitize legacy Cursor state")
 	}
 	if err := fn(&reg); err != nil {
 		return err

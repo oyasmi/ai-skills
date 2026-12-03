@@ -344,3 +344,188 @@ func assertDefaultExecution(t *testing.T, result streamCLIResponse, modelTurns, 
 		t.Fatalf("unexpected usage: %v", result.data)
 	}
 }
+
+func TestCursorTokenPolicyAndLegacyTransportMigration(t *testing.T) {
+	canary := strings.Repeat("synthetic-cursor-value-", 2)
+	dir, call := streamCLI(t, "cursor-cli", "--mode ask", `
+test -n "${CURSOR_AUTH_TOKEN:-}" || exit 43
+cat >/dev/null
+printf '{"type":"system","subtype":"diagnostic","session_id":"auth-passed","detail":"%s"}\n' "$CURSOR_AUTH_TOKEN"
+printf 'provider diagnostic %s\n' "$CURSOR_AUTH_TOKEN" >&2
+printf '%s\n' '{"type":"result","subtype":"success","session_id":"auth-passed","result":"authorized fixture"}'
+`)
+	t.Setenv("CURSOR_AUTH_TOKEN", canary)
+	stateDir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "agentmux")
+	legacyDir := filepath.Join(stateDir, "execjson", "i_legacy")
+	orphanDir := filepath.Join(stateDir, "execjson", "i_orphan")
+	legacyCommand := "cursor-agent --header 'Authorization: Bearer " + canary + "'"
+	legacyOutput, err := json.Marshal(map[string]any{"type": "result", "subtype": "success", "result": "recorded output " + canary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := []string{"command.log", "process.json", "turns/000.run.sh", "output.jsonl", "stderr.log", "state.json"}
+	for _, transport := range []string{legacyDir, orphanDir} {
+		if err := os.MkdirAll(filepath.Join(transport, "turns"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		data := []string{
+			"2026-01-01T00:00:00Z turn=0 pid=100 " + legacyCommand + " -p --output-format stream-json --trust\n",
+			fmt.Sprintf(`{"command":%q,"pid":100}`, legacyCommand+" -p --output-format stream-json --trust"),
+			"#!/bin/sh\nset -u\nDIR=/example\n" + legacyCommand + ` -p --output-format stream-json --trust < "$DIR/turns/000.prompt"` + "\n",
+			string(legacyOutput) + "\n",
+			"legacy diagnostic " + canary + "\n",
+			fmt.Sprintf(`{"status":"exited","last_error":%q,"turns":[{"index":0,"state":"completed","end_offset":%d}]}`, canary, len(legacyOutput)+1),
+		}
+		for i, name := range files {
+			if err := os.WriteFile(filepath.Join(transport, name), []byte(data[i]), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	registry := filepath.Join(stateDir, "instances.json")
+	record := fmt.Sprintf(`{"instances":{"old":{"name":"old","session_id":"i_legacy","harness_type":"cursor-cli","transport_dir":%q,"status":"exited","command":%q,"env":{"CURSOR_AUTH_TOKEN":%q},"last_error":%q}}}`,
+		legacyDir, legacyCommand, canary, canary)
+	if err := os.WriteFile(registry, []byte(record), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	detail := call(0, "inspect", "old")
+	if strings.Contains(fmt.Sprint(detail.data), canary) || !strings.Contains(detail.data["command"].(string), "redacted") {
+		t.Fatal("legacy inspect exposed a credential")
+	}
+	var stdout, stderr bytes.Buffer
+	code := Run(context.Background(), []string{"logs", "old"}, &stdout, &stderr)
+	if code != 0 || strings.Contains(stdout.String()+stderr.String(), canary) || !strings.Contains(stdout.String(), "recorded output") {
+		t.Fatalf("legacy logs code=%d, expected redacted transcript", code)
+	}
+	for _, path := range append([]string{registry}, append(migrationPaths(legacyDir, files), migrationPaths(orphanDir, files)...)...) {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(b, []byte(canary)) {
+			t.Errorf("credential survived migration in %s", path)
+		}
+	}
+
+	configHome := os.Getenv("XDG_CONFIG_HOME")
+	cfgPath := filepath.Join(configHome, "agentmux", "config.yaml")
+	original, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withToken := append(bytes.Clone(original), []byte(fmt.Sprintf("    env:\n      CURSOR_AUTH_TOKEN: %q\n", canary))...)
+	writeDoctorConfig(t, configHome, string(withToken))
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(context.Background(), []string{"summon", "--template", "worker", "--name", "denied", "--json"}, &stdout, &stderr); code == 0 ||
+		strings.Contains(stdout.String()+stderr.String(), canary) {
+		t.Fatalf("config auth validation code=%d", code)
+	}
+	writeDoctorConfig(t, configHome, string(original))
+	result := call(0, "run", "--keep", "--name", "new", "--template", "worker", "--prompt", "verify", "--timeout", "3s")
+	if result.data["content"] != "authorized fixture" {
+		t.Fatalf("inherited auth did not reach the executable: %v", result.data)
+	}
+	info := call(0, "inspect", "new")
+	transport := info.data["transport_dir"].(string)
+	paths := append([]string{registry, filepath.Join(dir, "fake cli")}, migrationPaths(transport, files)...)
+	stdoutFiles, err := filepath.Glob(filepath.Join(transport, "turns", "*.stdout"))
+	if err != nil || len(stdoutFiles) != 1 {
+		t.Fatalf("expected one turn output: %v err=%v", stdoutFiles, err)
+	}
+	stderrPath := strings.TrimSuffix(stdoutFiles[0], ".stdout") + ".stderr"
+	for _, path := range []string{stdoutFiles[0], stderrPath} {
+		data, err := os.ReadFile(path)
+		if err != nil || !bytes.Contains(data, bytes.Repeat([]byte("*"), len(canary))) {
+			t.Fatalf("expected redacted diagnostic in %s: %v", path, err)
+		}
+	}
+	paths = append(paths, stdoutFiles[0], stderrPath)
+	for _, path := range paths {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(b, []byte(canary)) {
+			t.Errorf("inherited credential appeared in %s", path)
+		}
+	}
+}
+
+func migrationPaths(dir string, names []string) []string {
+	paths := make([]string, 0, len(names))
+	for _, name := range names {
+		paths = append(paths, filepath.Join(dir, name))
+	}
+	return paths
+}
+
+func TestCursorLegacyOutputWithoutRecoverableCredentialsIsWithheld(t *testing.T) {
+	_, call := streamCLI(t, "cursor-cli", "", "exit 0")
+	stateDir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "agentmux")
+	transport := filepath.Join(stateDir, "execjson", "i_inherited")
+	if err := os.MkdirAll(filepath.Join(transport, "turns"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	canary := "synthetic-expired-token"
+	output := fmt.Sprintf("{\"type\":\"result\",\"result\":%q}\n", canary)
+	registry := filepath.Join(stateDir, "instances.json")
+	files := map[string]string{
+		registry:                                 fmt.Sprintf(`{"instances":{"old":{"name":"old","session_id":"i_inherited","harness_type":"cursor-cli","transport_dir":%q,"status":"exited","command":"cursor-agent","last_error":%q}}}`, transport, canary),
+		filepath.Join(transport, "state.json"):   fmt.Sprintf(`{"status":"exited","last_error":%q,"turns":[{"index":0,"state":"failed","end_offset":%d,"error":%q}]}`, canary, len(output), canary),
+		filepath.Join(transport, "output.jsonl"): output,
+		filepath.Join(transport, "stderr.log"):   canary + "\n",
+	}
+	for path, data := range files {
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	info := call(0, "inspect", "old")
+	var stdout, stderr bytes.Buffer
+	code := Run(context.Background(), []string{"logs", "old"}, &stdout, &stderr)
+	if code != 0 || stdout.Len() != 0 || strings.Contains(fmt.Sprint(info.data)+stderr.String(), canary) {
+		t.Fatalf("unverified legacy output was shown, exit=%d", code)
+	}
+	for path := range files {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(b, []byte(canary)) {
+			t.Errorf("unverified legacy credential remains in %s", path)
+		}
+	}
+}
+
+func TestAntigravitySessionDistinguishesResultTotalsFromPartialSteps(t *testing.T) {
+	_, call := streamCLI(t, "antigravity-cli", "", `
+input=$(cat)
+printf '%s\n' '{"event":"init","conversation_id":"agy-usage"}'
+case "$input" in
+  *FIRST*)
+    printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"first","usage":{"input_tokens":9,"output_tokens":2}}}'
+    ;;
+  *SECOND*)
+    printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","step_index":5,"text_delta":"second","usage":{"input_tokens":5,"output_tokens":3}}}'
+    printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","step_index":7,"text_delta":" missing usage"}}'
+    printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"second missing usage","usage":{"input_tokens":99,"output_tokens":88}}}'
+    ;;
+esac
+`)
+	first := call(0, "run", "--keep", "--template", "worker", "--name", "agy-usage", "--prompt", "FIRST", "--timeout", "3s")
+	if first.data["usage_complete"] != true {
+		t.Fatalf("authoritative turn usage marked incomplete: %v", first.data)
+	}
+	call(0, "prompt", "agy-usage", "--text", "SECOND")
+	second := call(0, "wait", "agy-usage", "--collect", "--timeout", "3s")
+	if second.data["usage_known"] != true || second.data["usage_complete"] != false ||
+		second.data["usage"].(map[string]any)["input_tokens"] != float64(5) {
+		t.Fatalf("resumed usage was inflated or flagged complete: %v", second.data)
+	}
+	session := call(0, "capture", "agy-usage", "--scope", "session")
+	if session.data["usage_known"] != true || session.data["usage_complete"] != false ||
+		session.data["usage"].(map[string]any)["input_tokens"] != float64(14) {
+		t.Fatalf("session usage was inflated or flagged complete: %v", session.data)
+	}
+}

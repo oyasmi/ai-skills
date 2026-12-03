@@ -390,10 +390,10 @@ Notes:
   data.content already carries the answer: a structured harness emits one message per protocol event, so by default data.messages is omitted entirely rather than returned capped. Ask for it with --trace, --raw, an explicit --history, or --since (each of those is already a deliberate request for event-level detail).
   Use --raw (optionally with --history 0) for debugging; the untouched event stream is always kept in the instance output.jsonl.
   Every structured capture returns data.next_cursor; pass it back as --since to read only what arrived after it, which is how a long run is watched cheaply.
-  --new does the same thing without a cursor to carry: the instance remembers where the last --new call left off and starts from there, so a plain "capture --new --json" in a loop is enough to watch a long run. The first --new call on an instance behaves like an ordinary capture.
+  --new starts at the beginning of the recorded session. It then remembers where the last --new call left off, so "capture --new --json" in a loop is enough to watch a long run.
   Structured capture includes execution facts when observed, even without --trace. For Antigravity and Cursor, usage_known means that at least one selected turn reported valid usage. usage_complete means all selected turns have complete accounting. Antigravity also exposes structured_output when the CLI returns it.
 
-  --since and --new both override --scope, are not capped by the default message limit, and need a recorded event stream, so terminal harnesses reject them.
+  --since and --new override --scope and require a recorded event stream. Omit --history or use --history 0. New cursors are tied to the instance session.
   capture is for reading output, not for waiting or querying status by itself.
   Use inspect --json when you only need current status or pane title.
   Use wait if you need to block until the agent appears done.

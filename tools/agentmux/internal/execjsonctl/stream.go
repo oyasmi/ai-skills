@@ -63,23 +63,27 @@ type streamOutcome struct {
 
 type streamParser struct {
 	streamOutcome
-	cursor         bool
-	expected       string
-	completeText   string
-	cursorDeltas   strings.Builder
-	cursorBuffered strings.Builder
-	cursorCalls    map[string]Usage
-	cursorModelIDs map[string]bool
-	cursorMessages int
-	resultTurns    int
-	resultText     string
-	firstOtherID   string
-	matchedSession bool
-	stepTexts      map[int]string
-	stepUsages     map[int]Usage
-	userSteps      map[int]bool
-	toolSteps      map[string]bool
-	commands       map[string]int
+	cursor             bool
+	expected           string
+	completeText       string
+	cursorDeltas       strings.Builder
+	cursorPending      string
+	cursorPendingID    string
+	cursorPendingTrace int
+	cursorLastDeltaID  string
+	cursorBuffered     strings.Builder
+	cursorCalls        map[string]Usage
+	cursorModelIDs     map[string]bool
+	cursorMessages     int
+	resultTurns        int
+	resultText         string
+	firstOtherID       string
+	matchedSession     bool
+	stepTexts          map[int]string
+	stepUsages         map[int]Usage
+	userSteps          map[int]bool
+	toolSteps          map[string]bool
+	commands           map[string]int
 }
 
 // parseStream reads a single turn's bounded byte range. A live, unterminated
@@ -87,7 +91,7 @@ type streamParser struct {
 // last object without a newline is accepted and a truncated tail is counted.
 func parseStream(r io.Reader, start, from int64, live, trace bool, harness, expected string) (streamOutcome, error) {
 	p := streamParser{
-		cursor: harness == harnessarg.Cursor, expected: expected,
+		cursor: harness == harnessarg.Cursor, expected: expected, cursorPendingTrace: -1,
 		stepTexts: map[int]string{}, stepUsages: map[int]Usage{}, userSteps: map[int]bool{},
 		toolSteps: map[string]bool{}, commands: map[string]int{},
 	}
@@ -117,6 +121,9 @@ func parseStream(r io.Reader, start, from int64, live, trace bool, harness, expe
 						p.events++
 						if trace {
 							msg.Raw = trimmed
+							if p.cursorPending != "" && msg.ContentType == "text_delta" {
+								p.cursorPendingTrace = len(p.messages)
+							}
 							p.messages = append(p.messages, msg)
 						}
 					}

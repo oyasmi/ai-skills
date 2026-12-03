@@ -14,6 +14,7 @@ import (
 	"github.com/oyasmi/ai-skills/tools/agentmux/internal/capture"
 	"github.com/oyasmi/ai-skills/tools/agentmux/internal/config"
 	"github.com/oyasmi/ai-skills/tools/agentmux/internal/harnessarg"
+	"github.com/oyasmi/ai-skills/tools/agentmux/internal/instance"
 	"github.com/oyasmi/ai-skills/tools/agentmux/internal/output"
 	"github.com/oyasmi/ai-skills/tools/agentmux/internal/service"
 )
@@ -382,17 +383,17 @@ func dispatch(ctx context.Context, svc service.Service, jsonMode bool, args []st
 			return waitMany(ctx, svc, names, stableMS, timeoutMS, mode, collect, jsonMode, stdout, stderr)
 		}
 		name := names[0]
-		inst, snap, err := svc.Wait(ctx, name, stableMS, timeoutMS)
+		var inst instance.Instance
+		var snap, collectSnap capture.Snapshot
+		if collect {
+			inst, snap, collectSnap, err = svc.WaitCollect(ctx, name, stableMS, timeoutMS)
+		} else {
+			inst, snap, err = svc.Wait(ctx, name, stableMS, timeoutMS)
+		}
 		if err != nil {
 			return writeErr(stdout, stderr, jsonMode, "wait", name, err)
 		}
-		var collectSnap capture.Snapshot
-		if collect && !snap.TimedOut {
-			inst, collectSnap, err = svc.Capture(ctx, name, capture.Options{History: -1, Scope: capture.ScopeCurrent})
-			if err != nil {
-				return writeErr(stdout, stderr, jsonMode, "wait", name, err)
-			}
-		}
+
 		if jsonMode {
 			data := map[string]any{
 				"timed_out":  snap.TimedOut,

@@ -215,6 +215,7 @@ func (s Service) resumeStructured(ctx context.Context, h harness, old instance.I
 	inst.Env = resolved.Env
 	inst.TransportDir = ""
 	inst.ReadCursor = ""
+	inst.PromptGeneration = 0
 	inst.EndedAt = time.Time{}
 	inst.EndReason = ""
 	inst.LastError = ""
@@ -346,7 +347,7 @@ func (s Service) Summon(ctx context.Context, in SummonInput) (SummonResult, erro
 	}
 	res.Warnings = append(res.Warnings, warnings...)
 	if prompt := strings.TrimSpace(resolved.Prompt); prompt != "" {
-		inst, err := s.Prompt(ctx, res.Instance.Name, prompt, "")
+		inst, err := s.prompt(ctx, res.Instance.Name, prompt, "", &res.Instance)
 		if err != nil {
 			return SummonResult{}, err
 		}
@@ -371,7 +372,12 @@ func (s Service) sharedCWDWarnings(ctx context.Context, selfName, cwd string) ([
 }
 
 func (s Service) Prompt(ctx context.Context, name string, text string, key string) (instance.Instance, error) {
-	if strings.TrimSpace(text) == "" && strings.TrimSpace(key) == "" {
+	return s.prompt(ctx, name, text, key, nil)
+}
+
+func (s Service) prompt(ctx context.Context, name, text, key string, expected *instance.Instance) (instance.Instance, error) {
+	hasText := strings.TrimSpace(text) != ""
+	if !hasText && strings.TrimSpace(key) == "" {
 		return instance.Instance{}, apperr.New("invalid_arguments", "prompt requires --text or --key")
 	}
 	var mapped string
@@ -383,86 +389,98 @@ func (s Service) Prompt(ctx context.Context, name string, text string, key strin
 		}
 	}
 	var inst instance.Instance
+	var keyErr error
 	err := s.withRegistryReconcileOne(ctx, name, func(reg *instance.Registry) error {
 		current, ok := reg.Get(name)
 		if !ok {
 			return apperr.New("instance_not_found", fmt.Sprintf("instance %q not found", name))
 		}
+		if expected != nil && !sameTurn(*expected, current) {
+			return generationChanged(name)
+		}
 		if current.Ended() {
 			return endedError(current)
 		}
 		inst = current
-		return nil
-	})
-	if err != nil {
-		return instance.Instance{}, err
-	}
-	if strings.TrimSpace(text) != "" {
-		if err := s.sendPrompt(ctx, &inst, text, !inst.FirstPromptSent); err != nil {
-			return instance.Instance{}, err
+		if hasText {
+			if err := s.sendPrompt(ctx, &inst, text, !inst.FirstPromptSent); err != nil {
+				return err
+			}
+			inst.PromptGeneration = max(inst.PromptGeneration, current.PromptGeneration+1)
 		}
-	}
-	h, structured := s.harnessFor(inst)
-	if key != "" {
-		if structured {
-			// Structured harnesses have no TUI: only C-c carries meaning,
-			// every other navigation key is a no-op.
-			if mapped == "C-c" {
-				next, err := h.Interrupt(ctx, inst)
-				if err != nil {
-					return instance.Instance{}, err
+		h, structured := s.harnessFor(inst)
+		if key != "" {
+			if structured {
+				if mapped == "C-c" {
+					next, err := h.Interrupt(ctx, inst)
+					keyErr = err
+					if err == nil {
+						inst = next
+					}
 				}
-				inst = next
+			} else {
+				keyErr = s.Tmux.SendKeys(ctx, target(inst.SessionID), mapped)
+				if keyErr == nil && !hasText {
+					inst.PromptGeneration++
+					inst.Status = instance.StatusBusy
+					inst.UpdatedAt = time.Now()
+					inst.LastActivityAt = inst.UpdatedAt
+					inst.BusyConfirmedAt = time.Time{}
+				}
 			}
-		} else {
-			if err := s.Tmux.SendKeys(ctx, target(inst.SessionID), mapped); err != nil {
-				return instance.Instance{}, err
-			}
 		}
-	}
-	// Text prompts already recorded their own activity, including whether the
-	// harness was observed starting; re-stamping it here would invalidate that
-	// observation. A bare key press has no such bookkeeping, so mark it busy:
-	// it is either submitting staged text or interrupting a run.
-	if !structured && strings.TrimSpace(text) == "" {
-		inst.Status = instance.StatusBusy
-		inst.UpdatedAt = time.Now()
-		inst.LastActivityAt = inst.UpdatedAt
-		inst.BusyConfirmedAt = time.Time{}
-	}
-	err = s.withRegistry(ctx, func(reg *instance.Registry) error {
-		current, ok := reg.Get(name)
-		if !ok {
-			return apperr.New("instance_not_found", fmt.Sprintf("instance %q not found", name))
-		}
-		if current.SessionID != inst.SessionID {
-			return apperr.New("instance_changed", fmt.Sprintf("instance %q changed while prompt was being sent", name))
-		}
+		// Save a prompt that was already sent even if the optional key failed.
 		reg.Put(inst)
 		return nil
 	})
 	if err != nil {
 		return instance.Instance{}, err
 	}
+	if keyErr != nil {
+		return instance.Instance{}, keyErr
+	}
 	return inst, nil
 }
 
+func sameTransport(expected, current instance.Instance) bool {
+	return expected.SessionID == current.SessionID && expected.TransportDir == current.TransportDir
+}
+
+func sameTurn(expected, current instance.Instance) bool {
+	return sameTransport(expected, current) && expected.PromptGeneration == current.PromptGeneration
+}
+
+func generationChanged(name string) error {
+	return apperr.New("instance_changed", fmt.Sprintf("instance %q changed to a different session or turn", name))
+}
+
 func (s Service) Capture(ctx context.Context, name string, opts capture.Options) (instance.Instance, capture.Snapshot, error) {
+	return s.capture(ctx, name, opts, nil)
+}
+
+func (s Service) capture(ctx context.Context, name string, opts capture.Options, expected *instance.Instance) (instance.Instance, capture.Snapshot, error) {
 	inst, err := s.getInstanceForCapture(ctx, name)
 	if err != nil {
 		return instance.Instance{}, capture.Snapshot{}, err
+	}
+	if expected != nil && !sameTurn(*expected, inst) {
+		return instance.Instance{}, capture.Snapshot{}, generationChanged(name)
 	}
 	if inst.Status == instance.StatusLost {
 		return instance.Instance{}, capture.Snapshot{}, apperr.New("session_not_found", fmt.Sprintf("session for %q not found", name))
 	}
 	if hs, structured := s.harnessFor(inst); structured {
+		if (opts.New || strings.TrimSpace(opts.Since) != "") && opts.History > 0 {
+			return instance.Instance{}, capture.Snapshot{}, apperr.New("invalid_arguments", "incremental capture requires --history 0 or an omitted --history")
+		}
 		if opts.New {
 			if strings.TrimSpace(opts.Since) != "" {
 				return instance.Instance{}, capture.Snapshot{}, apperr.New("invalid_arguments", "--new cannot be combined with --since")
 			}
-			// Nothing remembered yet: behave like an ordinary capture, the
-			// same as the first call in a --since chain would.
 			opts.Since = inst.ReadCursor
+			if opts.Since == "" {
+				opts.Since = "0"
+			}
 		}
 		// Raw, an explicit History, a non-empty Since, or New are each already
 		// a deliberate ask for event-level detail, so they imply Trace too.
@@ -478,9 +496,17 @@ func (s Service) Capture(ctx context.Context, name string, opts capture.Options)
 		// JSON for a single turn. Callers opt into that with --history 0.
 		// An incremental read is already bounded by how much is new, so capping
 		// it would silently drop output the caller will never see again.
-		if opts.History < 0 && strings.TrimSpace(opts.Since) == "" {
+		switch {
+		case opts.New || strings.TrimSpace(opts.Since) != "":
+			opts.History = 0
+		case opts.History < 0:
 			opts.History = defaultStructuredMessages
 		}
+		offset, err := offsetForInstance(inst, opts.Since)
+		if err != nil {
+			return instance.Instance{}, capture.Snapshot{}, err
+		}
+		opts.Since = offset
 		snap, err := hs.Capture(ctx, inst, opts)
 		if err != nil {
 			return instance.Instance{}, capture.Snapshot{}, err
@@ -488,25 +514,8 @@ func (s Service) Capture(ctx context.Context, name string, opts capture.Options)
 		// --new persists where this read ended, so the next --new call against
 		// this instance picks up from here without the caller tracking a
 		// cursor across calls itself.
-		nextCursor := ""
-		if opts.New {
-			if v, ok := snap.Extra["next_cursor"].(string); ok {
-				nextCursor = v
-			}
-		}
-		err = s.withRegistryReconcileOne(ctx, name, func(reg *instance.Registry) error {
-			current, ok := reg.Get(name)
-			if !ok {
-				return apperr.New("instance_not_found", fmt.Sprintf("instance %q not found", name))
-			}
-			inst = current
-			inst.UpdatedAt = time.Now()
-			if opts.New {
-				inst.ReadCursor = nextCursor
-			}
-			reg.Put(inst)
-			return nil
-		})
+		nextCursor := bindCursor(inst, &snap)
+		inst, err = s.commitStructuredCapture(ctx, inst, expected, opts.New, nextCursor)
 		if err != nil {
 			return instance.Instance{}, capture.Snapshot{}, err
 		}
@@ -533,6 +542,9 @@ func (s Service) Capture(ctx context.Context, name string, opts capture.Options)
 		if !ok {
 			return apperr.New("instance_not_found", fmt.Sprintf("instance %q not found", name))
 		}
+		if !sameTransport(inst, current) || (expected != nil && !sameTurn(*expected, current)) {
+			return generationChanged(name)
+		}
 		inst = current
 		if snap.Dead {
 			inst.Status = instance.StatusExited
@@ -550,6 +562,51 @@ func (s Service) Capture(ctx context.Context, name string, opts capture.Options)
 		return instance.Instance{}, capture.Snapshot{}, err
 	}
 	return inst, snap, nil
+}
+
+func offsetForInstance(inst instance.Instance, cursor string) (string, error) {
+	if session, offset, ok := strings.Cut(strings.TrimSpace(cursor), ":"); ok {
+		if session != inst.SessionID {
+			return "", generationChanged(inst.Name)
+		}
+		return offset, nil
+	}
+	// Previously issued cursors were bare byte offsets.
+	return cursor, nil
+}
+
+func bindCursor(inst instance.Instance, snap *capture.Snapshot) string {
+	if cursor, ok := snap.Extra["next_cursor"].(string); ok && cursor != "" {
+		bound := inst.SessionID + ":" + cursor
+		snap.Extra["next_cursor"] = bound
+		return bound
+	}
+	return ""
+}
+
+func (s Service) commitStructuredCapture(ctx context.Context, observed instance.Instance, expected *instance.Instance, advance bool, nextCursor string) (instance.Instance, error) {
+	name := observed.Name
+	var result instance.Instance
+	err := s.withRegistryReconcileOne(ctx, name, func(reg *instance.Registry) error {
+		current, ok := reg.Get(name)
+		if !ok {
+			return apperr.New("instance_not_found", fmt.Sprintf("instance %q not found", name))
+		}
+		if !sameTransport(observed, current) || (expected != nil && !sameTurn(*expected, current)) {
+			return generationChanged(name)
+		}
+		if advance && observed.ReadCursor != current.ReadCursor {
+			return apperr.New("instance_changed", fmt.Sprintf("another capture advanced the cursor for %q", name))
+		}
+		if advance {
+			current.ReadCursor = nextCursor
+		}
+		current.UpdatedAt = time.Now()
+		reg.Put(current)
+		result = current
+		return nil
+	})
+	return result, err
 }
 
 // Transcript reads the complete recorded conversation of a structured
@@ -575,16 +632,21 @@ func (s Service) Transcript(ctx context.Context, name, since string) (instance.I
 		return instance.Instance{}, capture.Snapshot{}, apperr.New("invalid_arguments",
 			fmt.Sprintf("logs needs a structured harness; instance %q uses %s", name, inst.HarnessType))
 	}
+	offset, err := offsetForInstance(inst, since)
+	if err != nil {
+		return instance.Instance{}, capture.Snapshot{}, err
+	}
 	snap, err := hs.Capture(ctx, inst, capture.Options{
 		History: 0,
 		Scope:   capture.ScopeSession,
-		Since:   since,
+		Since:   offset,
 		Trace:   true,
 		Raw:     true,
 	})
 	if err != nil {
 		return instance.Instance{}, capture.Snapshot{}, err
 	}
+	bindCursor(inst, &snap)
 	return inst, snap, nil
 }
 
@@ -594,13 +656,34 @@ func (s Service) Transcript(ctx context.Context, name, since string) (instance.I
 // through Snapshot.TimedOut that the agent is still working, and the instance
 // keeps its busy status. Only a broken instance produces an error.
 func (s Service) Wait(ctx context.Context, name string, stableMS, timeoutMS int) (instance.Instance, capture.Snapshot, error) {
+	return s.wait(ctx, name, stableMS, timeoutMS, nil)
+}
+
+func (s Service) WaitCollect(ctx context.Context, name string, stableMS, timeoutMS int) (instance.Instance, capture.Snapshot, capture.Snapshot, error) {
+	inst, waited, err := s.Wait(ctx, name, stableMS, timeoutMS)
+	if err != nil || waited.TimedOut {
+		return inst, waited, capture.Snapshot{}, err
+	}
+	inst, collected, err := s.capture(ctx, name, capture.Options{History: -1, Scope: capture.ScopeCurrent}, &inst)
+	return inst, waited, collected, err
+}
+
+func (s Service) wait(ctx context.Context, name string, stableMS, timeoutMS int, expected *instance.Instance) (instance.Instance, capture.Snapshot, error) {
 	started := time.Now()
 	inst, err := s.getInstanceForCapture(ctx, name)
 	if err != nil {
 		return instance.Instance{}, capture.Snapshot{}, err
 	}
+	if expected != nil && !sameTurn(*expected, inst) {
+		return instance.Instance{}, capture.Snapshot{}, generationChanged(name)
+	}
+	waitCtx, cancel := s.watchTurn(ctx, inst)
+	defer cancel(nil)
 	if h, structured := s.harnessFor(inst); structured {
-		snap, err := h.Wait(ctx, inst, time.Duration(timeoutMS)*time.Millisecond)
+		snap, err := h.Wait(waitCtx, inst, time.Duration(timeoutMS)*time.Millisecond)
+		if cause := context.Cause(waitCtx); cause != nil {
+			return instance.Instance{}, capture.Snapshot{}, cause
+		}
 		if err != nil {
 			if apperr.Code(err) != "capture_timeout" {
 				return instance.Instance{}, capture.Snapshot{}, err
@@ -612,6 +695,9 @@ func (s Service) Wait(ctx context.Context, name string, stableMS, timeoutMS int)
 			current, ok := reg.Get(name)
 			if !ok {
 				return apperr.New("instance_not_found", fmt.Sprintf("instance %q not found", name))
+			}
+			if !sameTurn(inst, current) {
+				return generationChanged(name)
 			}
 			inst = current
 			inst.UpdatedAt = time.Now()
@@ -639,9 +725,12 @@ func (s Service) Wait(ctx context.Context, name string, stableMS, timeoutMS int)
 	var snap capture.Snapshot
 	if opts.TitleState != nil {
 		// Title-driven harnesses need no screen scraping at all.
-		snap, err = capture.WaitUntilTitleIdle(ctx, s.Tmux, target(inst.SessionID), opts)
+		snap, err = capture.WaitUntilTitleIdle(waitCtx, s.Tmux, target(inst.SessionID), opts)
 	} else {
-		snap, err = capture.WaitStable(ctx, s.Tmux, target(inst.SessionID), opts)
+		snap, err = capture.WaitStable(waitCtx, s.Tmux, target(inst.SessionID), opts)
+	}
+	if cause := context.Cause(waitCtx); cause != nil {
+		return instance.Instance{}, capture.Snapshot{}, cause
 	}
 	if err != nil {
 		return instance.Instance{}, capture.Snapshot{}, err
@@ -651,6 +740,9 @@ func (s Service) Wait(ctx context.Context, name string, stableMS, timeoutMS int)
 		current, ok := reg.Get(name)
 		if !ok {
 			return apperr.New("instance_not_found", fmt.Sprintf("instance %q not found", name))
+		}
+		if !sameTurn(inst, current) {
+			return generationChanged(name)
 		}
 		inst = current
 		if snap.Dead {
@@ -678,14 +770,35 @@ func (s Service) Wait(ctx context.Context, name string, stableMS, timeoutMS int)
 	return inst, snap, nil
 }
 
-// settleUntil returns the instant before which an idle signal from this
-// instance is not yet believable.
-//
-// A harness needs time to react to a prompt: for a short window after the
-// prompt was sent, the pane title (and the screen) still describe the previous
-// turn. Trusting them there makes wait return "done" for work that has not
-// started. Only an instance that agentmux believes is busy needs the guard,
-// and only while the start of its work has not already been observed.
+// A concurrently submitted turn can keep a transport busy after the observed
+// turn ended. Stop polling that transport once its registry generation moves.
+func (s Service) watchTurn(ctx context.Context, observed instance.Instance) (context.Context, context.CancelCauseFunc) {
+	waitCtx, cancel := context.WithCancelCause(ctx)
+	go func() {
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-waitCtx.Done():
+				return
+			case <-ticker.C:
+				reg, err := instance.Load(s.Paths.Registry)
+				if err != nil {
+					cancel(err)
+					return
+				}
+				current, ok := reg.Get(observed.Name)
+				if !ok || !sameTurn(observed, current) {
+					cancel(generationChanged(observed.Name))
+					return
+				}
+			}
+		}
+	}()
+	return waitCtx, cancel
+}
+
+// settleUntil guards against idle signals that still describe the previous turn.
 func (s Service) settleUntil(inst instance.Instance, stableMS int) time.Time {
 	if inst.Status != instance.StatusBusy {
 		return time.Time{}
@@ -737,11 +850,18 @@ func (s Service) AttachCommand(inst instance.Instance) *exec.Cmd {
 }
 
 func (s Service) HaltWithOptions(ctx context.Context, name string, immediately bool, timeout time.Duration) (instance.Instance, error) {
+	return s.halt(ctx, name, immediately, timeout, nil)
+}
+
+func (s Service) halt(ctx context.Context, name string, immediately bool, timeout time.Duration, expected *instance.Instance) (instance.Instance, error) {
 	var out instance.Instance
 	err := s.withRegistryReconcileOne(ctx, name, func(reg *instance.Registry) error {
 		inst, ok := reg.Get(name)
 		if !ok {
 			return apperr.New("instance_not_found", fmt.Sprintf("instance %q not found", name))
+		}
+		if expected != nil && !sameTurn(*expected, inst) {
+			return generationChanged(name)
 		}
 		if inst.Ended() {
 			// Halting an instance that already stopped is a no-op, not an error:

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -33,6 +34,7 @@ type Turn struct {
 	EndOffset    int64     `json:"end_offset,omitempty"`
 	PID          int       `json:"pid,omitempty"`
 	PGID         int       `json:"pgid,omitempty"`
+	StreamID     string    `json:"stream_id,omitempty"`
 	ResumeID     string    `json:"resume_id,omitempty"`
 	StderrOffset int64     `json:"stderr_offset,omitempty"`
 	ProcessStart string    `json:"process_start,omitempty"`
@@ -92,6 +94,10 @@ func lastTurn(st *State) int {
 }
 
 func withStateLocked(path string, fn func(*State) error) error {
+	return withStateTransaction(path, fn, nil, nil)
+}
+
+func withStateTransaction(path string, fn func(*State) error, rollback, committed func()) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return apperr.Wrap("execjson_state_error", err, "create state dir")
 	}
@@ -109,10 +115,20 @@ func withStateLocked(path string, fn func(*State) error) error {
 	if err != nil {
 		return err
 	}
-	if err := fn(&st); err != nil {
+	err = fn(&st)
+	if err == nil {
+		err = saveState(path, st)
+	}
+	if err != nil {
+		if rollback != nil {
+			rollback()
+		}
 		return err
 	}
-	return saveState(path, st)
+	if committed != nil {
+		committed()
+	}
+	return nil
 }
 
 func loadState(path string) (State, error) {
@@ -129,6 +145,11 @@ func loadState(path string) (State, error) {
 	}
 	if st.Turns == nil {
 		st.Turns = []Turn{}
+	}
+	for _, turn := range st.Turns {
+		if id := turn.StreamID; id != "" && (!strings.HasPrefix(id, "stream-") || filepath.Base(id) != id) {
+			return State{}, apperr.New("execjson_state_error", "invalid turn stream identity")
+		}
 	}
 	return st, nil
 }

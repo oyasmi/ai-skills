@@ -82,12 +82,12 @@ func (s Service) Run(ctx context.Context, in RunInput) (RunResult, error) {
 	}
 	name := res.Instance.Name
 
-	queuedMS, err := s.WaitIfBusy(ctx, name, in.TimeoutMS)
+	ready, queuedMS, err := s.waitIfBusy(ctx, name, in.TimeoutMS, &res.Instance)
 	if err != nil {
 		return RunResult{}, err
 	}
 
-	sent, err := s.Prompt(ctx, name, prompt, "")
+	sent, err := s.prompt(ctx, name, prompt, "", &ready)
 	if err != nil {
 		return RunResult{}, err
 	}
@@ -107,14 +107,14 @@ func (s Service) Run(ctx context.Context, in RunInput) (RunResult, error) {
 	if remaining < 0 {
 		remaining = 0
 	}
-	inst, waitSnap, err := s.Wait(ctx, name, s.Config.Defaults.Capture.StableMS, remaining)
+	_, waitSnap, err := s.wait(ctx, name, s.Config.Defaults.Capture.StableMS, remaining, &sent)
 	if err != nil {
 		return RunResult{}, err
 	}
 
 	// Read the result even after a timeout: partial output is what tells the
 	// caller whether the agent is making progress or stuck.
-	inst, snap, err := s.Capture(ctx, name, in.Capture)
+	inst, snap, err := s.capture(ctx, name, in.Capture, &sent)
 	if err != nil {
 		return RunResult{}, err
 	}
@@ -122,7 +122,7 @@ func (s Service) Run(ctx context.Context, in RunInput) (RunResult, error) {
 		// A synchronous run owns an instance it created. Close it after the
 		// final capture so the result remains available while the transport is
 		// still open, then leave the registry tombstone for inspection.
-		ended, haltErr := s.HaltWithOptions(ctx, name, false, 5*time.Second)
+		ended, haltErr := s.halt(ctx, name, false, 5*time.Second, &sent)
 		if haltErr != nil {
 			res.Warnings = append(res.Warnings, "cleanup_failed:"+haltErr.Error())
 		} else {
@@ -149,19 +149,27 @@ func (s Service) WaitIfBusy(ctx context.Context, name string, budgetMS int) (que
 	if budgetMS <= 0 {
 		return 0, nil
 	}
+	_, queuedMS, err = s.waitIfBusy(ctx, name, budgetMS, nil)
+	return queuedMS, err
+}
+
+func (s Service) waitIfBusy(ctx context.Context, name string, budgetMS int, expected *instance.Instance) (instance.Instance, int, error) {
 	inst, err := s.getInstanceForCapture(ctx, name)
 	if err != nil {
-		return 0, err
+		return inst, 0, err
 	}
-	if inst.Status != instance.StatusBusy {
-		return 0, nil
+	if expected != nil && !sameTransport(*expected, inst) {
+		return inst, 0, generationChanged(name)
 	}
-	_, snap, err := s.Wait(ctx, name, s.Config.Defaults.Capture.StableMS, budgetMS)
+	if budgetMS <= 0 || inst.Status != instance.StatusBusy {
+		return inst, 0, nil
+	}
+	inst, snap, err := s.wait(ctx, name, s.Config.Defaults.Capture.StableMS, budgetMS, &inst)
 	if err != nil {
-		return 0, err
+		return inst, 0, err
 	}
 	if snap.TimedOut {
-		return snap.ElapsedMS, apperr.New("instance_busy", fmt.Sprintf("instance %q is still finishing earlier work after %dms; increase the timeout or use a different instance", name, snap.ElapsedMS))
+		return inst, snap.ElapsedMS, apperr.New("instance_busy", fmt.Sprintf("instance %q is still finishing earlier work after %dms; increase the timeout or use a different instance", name, snap.ElapsedMS))
 	}
-	return snap.ElapsedMS, nil
+	return inst, snap.ElapsedMS, nil
 }

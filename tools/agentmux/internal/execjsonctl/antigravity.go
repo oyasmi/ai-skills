@@ -81,6 +81,21 @@ func (p *streamParser) agyStep(step streamRecord) NormalizedMessage {
 			failed = &value
 		}
 		params := objectField(info, "parameters")
+		diagnostic := agyToolError(info)
+		if diagnostic == "" {
+			diagnostic = agyToolError(step)
+		}
+		if diagnostic != "" {
+			phase = "failed"
+			value := true
+			failed = &value
+			normalized := strings.NewReplacer("_", "", "-", "", " ", "").Replace(strings.ToLower(diagnostic))
+			if strings.Contains(normalized, "permissiondenied") || strings.Contains(normalized, "notauthorized") ||
+				strings.Contains(normalized, "userdenied") || strings.Contains(normalized, "approvalrequired") || strings.Contains(normalized, "deniedbypolicy") {
+				subject := firstString(params, "CommandLine", "command", "TargetFile", "Path", "file_path", "path")
+				p.execution.AddDenial(strings.TrimSpace(name + " " + subject + ": " + diagnostic))
+			}
+		}
 		p.addTool(key, phase, name, params, capture.CommandFact{Failed: failed}, "CommandLine", "command", "Path", "TargetFile", "SearchPath", "Directory", "file_path", "target_file", "path", "Query", "Pattern", "query", "pattern", "Url", "url", "Role", "Description", "toolSummary")
 		return toolMessage(name, phase, params)
 	}
@@ -94,9 +109,21 @@ func (p *streamParser) agyStep(step streamRecord) NormalizedMessage {
 	}
 }
 
+func agyToolError(info streamRecord) string {
+	if diagnostic := firstString(info, "error"); diagnostic != "" {
+		return diagnostic
+	}
+	detail := field[streamRecord](info, "error")
+	return strings.TrimSpace(firstString(detail, "code", "type") + " " + firstString(detail, "message", "error", "reason"))
+}
+
 func (p *streamParser) agyResult(r streamRecord) NormalizedMessage {
 	p.resultText = field[string](r, "response")
-	p.structured = r["structured_output"]
+	if raw := r["structured_output"]; present(raw) {
+		p.structured = raw
+	} else {
+		p.structured = nil
+	}
 	p.resultTurns = field[int](r, "num_turns")
 	p.execution.ReadDenials(r["denied_actions"])
 	p.execution.ReadDenials(r["permission_denials"])
@@ -123,6 +150,11 @@ func (p *streamParser) agyResult(r streamRecord) NormalizedMessage {
 			p.error += " (" + notice + ")"
 			return NormalizedMessage{Type: "result", ContentType: string(p.terminal), Text: p.error}
 		}
+		if strings.TrimSpace(p.resultText) == "" && !present(p.structured) && !p.agyHasText() {
+			p.terminal = TurnFailed
+			p.error = "antigravity-cli produced no answer after permission denials: " + notice
+			return NormalizedMessage{Type: "result", ContentType: string(p.terminal), Text: p.error}
+		}
 		return NormalizedMessage{Type: "result", ContentType: "permission_notice", Text: notice}
 	}
 	text := p.error
@@ -133,6 +165,15 @@ func (p *streamParser) agyResult(r streamRecord) NormalizedMessage {
 		}
 	}
 	return NormalizedMessage{Type: "result", ContentType: string(p.terminal), Text: text}
+}
+
+func (p *streamParser) agyHasText() bool {
+	for _, text := range p.stepTexts {
+		if strings.TrimSpace(text) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func agyUsage(record streamRecord) (Usage, bool) {
@@ -179,6 +220,9 @@ func (p *streamParser) finishAgy() {
 	if p.terminal == TurnCompleted && len(p.execution.DeniedActions) > 0 {
 		p.content = strings.TrimSpace(fmt.Sprintf("[antigravity-cli permission notice] Denied actions: %s\n\n%s", strings.Join(p.execution.DeniedActions, ", "), p.content))
 	}
+	// Only an authoritative per-turn result establishes full coverage.
+	// Step events are useful as subtotals even when some steps omit usage.
+	p.usageComplete = p.expected == "" && p.usageKnown && p.terminal == TurnCompleted
 	if p.expected != "" || !p.usageKnown {
 		p.usage, p.usageKnown = Usage{}, false
 		// A resumed result reports cumulative conversation usage. Only step
@@ -197,5 +241,4 @@ func (p *streamParser) finishAgy() {
 	if p.execution.ModelTurns == 0 && strings.TrimSpace(p.resultText) != "" {
 		p.execution.ModelTurns = 1
 	}
-	p.usageComplete = p.usageKnown && p.terminal == TurnCompleted
 }

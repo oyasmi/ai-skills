@@ -2,7 +2,9 @@ package execjsonctl
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -54,7 +56,7 @@ func TestCursorStreamTerminalAndMalformedFrames(t *testing.T) {
 		{"empty success excludes delta", partial + `{"type":"result","subtype":"success","result":""}`, "", "", TurnCompleted, 0, false},
 		{"result fallback", partial + `{"type":"result","result":"answer"}`, "answer", "", TurnCompleted, 0, false},
 		{"failed with earlier error", `{"type":"error","message":"rate limit"}` + "\n" + `{"type":"result","subtype":"error","result":""}`, "", "rate limit", TurnFailed, 0, false},
-		{"failed with result", partial + `{"type":"result","subtype":"success","is_error":true,"result":"denied"}`, "denied", "denied", TurnFailed, 0, false},
+		{"failed result preserves body and diagnostic", partial + `{"type":"result","subtype":"success","is_error":true,"result":"denied"}`, "unfinished", "denied", TurnFailed, 0, false},
 		{"drift with invalid lines", "startup noise\n[]\n" + `{"type":"future","message":{"unknown":123}}` + "\n" + `{"type":"result","future_status":true}`, "", "unrecognized result", TurnFailed, 2, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -233,8 +235,13 @@ exit 0
 		_ = os.WriteFile(filepath.Join(dir, "allow-child-exit"), nil, 0o600)
 		_ = signalGroup(busy.ProcessGroupID, syscall.SIGKILL)
 	})
+	st, err := loadState(statePath(busy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	exitPath := turnExitPath(busy, st.Turns[0])
 	deadline := time.Now().Add(3 * time.Second)
-	for readExitCode(exitCodePath(busy.TransportDir, 0)) == nil {
+	for readExitCode(exitPath) == nil {
 		if time.Now().After(deadline) {
 			t.Fatal("launcher did not exit")
 		}
@@ -269,4 +276,185 @@ exit 0
 	if err != nil || snap.Extra["turn_state"] != string(TurnCancelled) || snap.Content != "" {
 		t.Fatalf("capture after stopping group: %+v error=%v", snap, err)
 	}
+}
+
+func TestCursorRetryFlushAndFailedEmptyResult(t *testing.T) {
+	input := `{"type":"assistant","timestamp_ms":1,"model_call_id":"a","message":{"content":[{"type":"text","text":"one"}]}}
+{"type":"assistant","timestamp_ms":2,"model_call_id":"a","message":{"content":[{"type":"text","text":" two"}]}}
+{"type":"assistant","timestamp_ms":3,"message":{"content":[{"type":"text","text":"one two"}]}}
+{"type":"retry","subtype":"starting","attempt":1,"is_resume":true}
+{"type":"assistant","timestamp_ms":4,"message":{"content":[{"type":"text","text":" three"}]}}
+{"type":"result","subtype":"error","is_error":true,"result":""}`
+	for _, diagnostic := range []string{"", "provider unavailable"} {
+		frames := strings.Replace(input, `"result":""`, fmt.Sprintf(`"result":%q`, diagnostic), 1)
+		got := parseTestStream(t, frames, harnessarg.Cursor, "", false)
+		if got.content != "one two three" || got.terminal != TurnFailed || got.error == "" {
+			t.Fatalf("content=%q terminal=%q error=%q", got.content, got.terminal, got.error)
+		}
+	}
+}
+
+func TestCursorSnapshotWithoutCallIDAtModelBoundary(t *testing.T) {
+	input := `{"type":"assistant","timestamp_ms":1,"message":{"content":[{"type":"text","text":"ha"}]}}
+{"type":"assistant","timestamp_ms":2,"message":{"content":[{"type":"text","text":"ha"}]}}
+{"type":"assistant","timestamp_ms":3,"message":{"content":[{"type":"text","text":"haha!"}]}}
+{"type":"usage","subtype":"model_call","model_call_id":"call","usage":{"inputTokens":8,"outputTokens":2}}
+{"type":"result","subtype":"error","is_error":true,"result":"provider unavailable"}`
+	out := parseTestStream(t, input, harnessarg.Cursor, "", true)
+	if out.content != "haha!" || out.messages[2].Text != "!" || !out.usageKnown || out.usageComplete {
+		t.Fatalf("unexpected snapshot or usage: %+v", out)
+	}
+}
+
+func TestCursorShellFailureVariants(t *testing.T) {
+	for _, tc := range []struct {
+		result string
+		code   int
+	}{
+		{`{"failure":{"exitCode":12}}`, 12},
+		{`{"timeout":{"timeoutMs":1000}}`, 0},
+		{`{"spawnError":{"error":"spawn failed"}}`, 0},
+	} {
+		out := parseTestStream(t, `{"type":"tool_call","subtype":"started","call_id":"c","tool_call":{"shellToolCall":{"args":{"command":"probe"}}}}`+"\n"+
+			`{"type":"tool_call","subtype":"completed","call_id":"c","tool_call":{"shellToolCall":{"result":`+tc.result+`}}}`, harnessarg.Cursor, "", false)
+		command := out.execution.Commands[0]
+		if command.Failed == nil || !*command.Failed || (tc.code > 0 && (command.ExitCode == nil || *command.ExitCode != tc.code)) {
+			t.Errorf("%s: %+v", tc.result, command)
+		}
+	}
+}
+
+func TestAntigravitySingleDenialWithNullStructuredOutput(t *testing.T) {
+	for _, tc := range []struct {
+		denials string
+		state   TurnState
+	}{
+		{`{"action":"write","display_name":"Update file"}`, TurnFailed},
+		{`[]`, TurnCompleted},
+	} {
+		input := `{"event":"result","result":{"status":"SUCCESS","response":"","structured_output":null,"denied_actions":` + tc.denials + `}}`
+		out := parseTestStream(t, input, harnessarg.Antigravity, "", false)
+		if out.terminal != tc.state || out.content != "" || out.structured != nil {
+			t.Errorf("denials=%s: state=%s content=%q structured=%s", tc.denials, out.terminal, out.content, out.structured)
+		}
+	}
+}
+
+func TestAntigravityPermissionOnlySuccessAndIncompleteUsage(t *testing.T) {
+	input := `{"event":"init","conversation_id":"target"}
+{"event":"step_update","step_update":{"step_index":2,"step_type":"agent_response","usage":{"input_tokens":8,"output_tokens":1}}}
+{"event":"step_update","step_update":{"step_index":3,"step_type":"agent_response"}}
+{"event":"step_update","step_update":{"step_index":4,"step_type":"tool","state":"ERROR","tool_info":{"name":"write_to_file","parameters":{"TargetFile":"example.txt"},"error":{"code":"PERMISSION_DENIED","message":"Permission denied by policy"}}}}
+{"event":"result","result":{"status":"SUCCESS","response":"","usage":{"input_tokens":800,"output_tokens":200},"denied_actions":[{"action":"run_command","display_name":"Shell command"}]}}`
+	out := parseTestStream(t, input, harnessarg.Antigravity, "target", false)
+	if out.terminal != TurnFailed || !strings.Contains(out.error, "permission") ||
+		!strings.Contains(strings.Join(out.execution.DeniedActions, ","), "Shell command") ||
+		!strings.Contains(strings.Join(out.execution.DeniedActions, ","), "example.txt") ||
+		!out.usageKnown || out.usageComplete || out.usage.InputTokens != 8 {
+		t.Fatalf("terminal=%q error=%q execution=%+v usage=%+v complete=%v", out.terminal, out.error, out.execution, out.usage, out.usageComplete)
+	}
+	empty := parseTestStream(t, `{"event":"result","result":{"status":"SUCCESS","response":""}}`, harnessarg.Antigravity, "", false)
+	if empty.terminal != TurnCompleted {
+		t.Fatalf("normal empty result was rejected: %s", empty.error)
+	}
+	partial := parseTestStream(t, strings.ReplaceAll(strings.ReplaceAll(input,
+		`"response":""`, `"response":"answer"`), `"input_tokens":800`, `"input_tokens":900`), harnessarg.Antigravity, "target", false)
+	if partial.terminal != TurnCompleted || !partial.usageKnown || partial.usageComplete || !strings.Contains(partial.content, "permission notice") {
+		t.Fatalf("partial permission result: content=%q terminal=%q complete=%v", partial.content, partial.terminal, partial.usageComplete)
+	}
+}
+
+func TestStreamEscapedWriterCannotContaminateNextTurn(t *testing.T) {
+	t.Run("direct output", func(t *testing.T) {
+		for _, env := range os.Environ() {
+			if key, _, ok := strings.Cut(env, "="); ok && len(harnessarg.CursorEnvSecrets([]string{env})) > 0 {
+				t.Setenv(key, "")
+			}
+		}
+		testStreamEscapedWriter(t)
+	})
+	t.Run("credential-filtered output", func(t *testing.T) {
+		t.Setenv("CURSOR_AUTH_TOKEN", "synthetic-not-a-real-credential")
+		testStreamEscapedWriter(t)
+	})
+}
+
+func testStreamEscapedWriter(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := filepath.Join(dir, "cursor-fixture")
+	body := `#!/bin/sh
+input=$(cat)
+case "$input" in
+  *first*)
+    AGENTMUX_TEST_ESCAPE=1 ` + shellQuote(testBin) + ` -test.run='^TestStreamEscapeHelper$'
+    printf '%s\n' '{"type":"result","subtype":"success","session_id":"isolated","result":"first"}'
+    ;;
+  *second*)
+    touch second-ready
+    while [ ! -f detached-finished ]; do sleep 0.01; done
+    printf '%s\n' '{"type":"assistant","timestamp_ms":1,"session_id":"isolated","message":{"content":[{"type":"text","text":"NEW"}]}}'
+    exit 4
+    ;;
+esac
+`
+	if err := os.WriteFile(cmd, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	c := Controller{StateDir: dir, PollMS: 5}
+	inst, err := c.Start(ctx, instance.Instance{Name: "worker", SessionID: "i_test", HarnessType: harnessarg.Cursor, CWD: dir}, shellQuote(cmd), "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.WriteFile(filepath.Join(dir, "second-ready"), nil, 0o600)
+		_ = c.Halt(ctx, inst, true, time.Second)
+	})
+	first, err := c.SendPrompt(ctx, inst, "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first = waitIdle(t, c, first)
+	second, err := c.SendPrompt(ctx, first, "second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second = waitIdle(t, c, second)
+	snap, err := c.Capture(ctx, second, capture.Options{Scope: capture.ScopeCurrent, History: 0, Trace: true, Raw: true})
+	if err != nil || snap.Content != "NEW" || snap.Extra["turn_state"] != "failed" ||
+		strings.Contains(fmt.Sprint(snap.Extra), "detached-old") {
+		t.Fatalf("current capture includes prior attempt: content=%q extra=%v error=%v", snap.Content, snap.Extra, err)
+	}
+}
+
+func TestStreamEscapeHelper(t *testing.T) {
+	if os.Getenv("AGENTMUX_TEST_ESCAPE") != "1" {
+		return
+	}
+	cmd := exec.Command("/bin/sh", "-c", `
+for _ in $(seq 1 300); do
+  if [ -f second-ready ]; then
+    # A redacting writer may already have closed the old pipe. Keep
+    # the test's coordination file independent of that subprocess.
+    (
+      printf '%s\n' '{"type":"result","subtype":"success","session_id":"isolated","result":"detached-old"}'
+      printf '%s\n' 'detached-old stderr' >&2
+    )
+    touch detached-finished
+    exit 0
+  fi
+  sleep 0.01
+done
+`)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	os.Exit(0)
 }

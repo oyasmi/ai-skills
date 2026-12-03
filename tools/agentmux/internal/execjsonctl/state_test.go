@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -242,5 +243,36 @@ func assertNoStateTemps(t *testing.T, dir string) {
 		if strings.Contains(entry.Name(), ".tmp") {
 			t.Fatalf("temp file left behind: %s", entry.Name())
 		}
+	}
+}
+
+func TestStateSaveFailureRollsBackUnderLock(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	if err := saveState(path, initialState("", time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	rollback := false
+	err := withStateTransaction(path, func(st *State) error {
+		// The callback successfully started an attempt, but the atomic state
+		// replacement will fail because its destination is now a directory.
+		if err := os.Rename(path, path+".previous"); err != nil {
+			return err
+		}
+		return os.Mkdir(path, 0o700)
+	}, func() {
+		f, err := os.OpenFile(path+".lock", os.O_RDWR, 0o600)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer f.Close()
+		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); !errors.Is(err, syscall.EWOULDBLOCK) {
+			t.Errorf("rollback released the transport lock: %v", err)
+		}
+		rollback = true
+	}, func() { t.Error("failed transaction published an attempt") })
+	if !rollback || apperr.Code(err) != "execjson_state_error" {
+		t.Fatalf("rollback=%v err=%v", rollback, err)
 	}
 }

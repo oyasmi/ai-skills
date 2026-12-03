@@ -134,7 +134,7 @@ func (c Controller) SendPrompt(ctx context.Context, inst instance.Instance, text
 	}
 	var spawned Turn
 	var blocked error
-	err := withStateLocked(statePath(inst), func(st *State) error {
+	err := withStateTransaction(statePath(inst), func(st *State) error {
 		if i := runningTurn(st); i >= 0 {
 			if turnAlive(inst, st.Turns[i]) {
 				return apperr.New("execjson_instance_busy", fmt.Sprintf("instance %q is running a turn; wait for it before prompting again", inst.Name))
@@ -175,13 +175,28 @@ func (c Controller) SendPrompt(ctx context.Context, inst instance.Instance, text
 		}
 		_ = os.Remove(exitCodePath(inst.TransportDir, turn))
 		script := runScriptPath(inst.TransportDir, turn)
-		if err := writeRunScript(inst.TransportDir, script, command, turn); err != nil {
+		startOffset := fileSize(outputPath(inst))
+		var streamID string
+		var err error
+		if stream {
+			streamID, err = newTurnStream(inst.TransportDir)
+			if err != nil {
+				return err
+			}
+			startOffset = st.LastReadOffset
+			stderrOffset = 0
+		}
+		env := envList(inst.Env)
+		var cursorFiles []string
+		if inst.HarnessType == harnessarg.Cursor && len(harnessarg.CursorEnvSecrets(env)) > 0 {
+			attempt := Turn{StreamID: streamID}
+			cursorFiles = []string{turnOutputPath(inst, attempt), turnStderrPath(inst, attempt)}
+		}
+		if err := writeRunScript(inst.TransportDir, script, command, turn, streamID, len(cursorFiles) != 0); err != nil {
 			return err
 		}
 
-		startOffset := fileSize(outputPath(inst))
-		var err error
-		spawned, err = spawnTurn(script, inst.CWD, inst.Env, stream)
+		spawned, err = spawnTurn(script, inst.CWD, env, stream, cursorFiles...)
 		if err != nil {
 			return err
 		}
@@ -199,6 +214,7 @@ func (c Controller) SendPrompt(ctx context.Context, inst instance.Instance, text
 		}); err != nil {
 			return err
 		}
+		spawned.StreamID = streamID
 		spawned.Index = turn
 		spawned.StartedAt = now
 		spawned.StartOffset = startOffset
@@ -208,15 +224,18 @@ func (c Controller) SendPrompt(ctx context.Context, inst instance.Instance, text
 		st.Turns = append(st.Turns, spawned)
 		st.Status = statusBusy
 		return nil
-	})
-	if err != nil {
-		// spawnTurn creates a detached process. If any later persistence step
-		// fails, the state transaction is discarded and no turn can track that
-		// process, so roll it back before returning the error.
+	}, func() {
+		// Keep the transport lock until the failed launch is rolled back.
 		if spawned.PID > 0 && (!stream || streamGroupAlive(spawned)) {
 			_ = signalGroup(spawned.PGID, syscall.SIGKILL)
-			waitUntilExit(ctx, func() bool { return turnAlive(inst, spawned) }, interruptGrace)
+			waitUntilExit(context.WithoutCancel(ctx), func() bool { return turnAlive(inst, spawned) }, interruptGrace)
 		}
+	}, func() {
+		if spawned.StreamID != "" {
+			publishTurnStream(inst.TransportDir, spawned.StreamID)
+		}
+	})
+	if err != nil {
 		return inst, err
 	}
 
@@ -227,6 +246,7 @@ func (c Controller) SendPrompt(ctx context.Context, inst instance.Instance, text
 	now := nowUTC()
 	inst.ProcessID = spawned.PID
 	inst.ProcessGroupID = spawned.PGID
+	inst.PromptGeneration = max(inst.PromptGeneration, uint64(spawned.Index+1))
 	inst.FirstPromptSent = true
 	inst.Status = instance.StatusBusy
 	inst.LastActivityAt = now
@@ -265,6 +285,9 @@ func (c Controller) Reconcile(ctx context.Context, inst instance.Instance) (inst
 }
 
 func (c Controller) applyState(inst instance.Instance, st State) instance.Instance {
+	// Recover a submitted turn from durable transport state even if the
+	// outer registry transaction failed after the launcher was saved.
+	inst.PromptGeneration = max(inst.PromptGeneration, uint64(len(st.Turns)))
 	inst.ThreadID = st.ThreadID
 	switch {
 	case st.Status == statusExited:
@@ -552,6 +575,15 @@ func (c Controller) Halt(ctx context.Context, inst instance.Instance, immediatel
 }
 
 func (c Controller) Attach(inst instance.Instance) *exec.Cmd {
+	if harnessarg.IsStream(inst.HarnessType) {
+		current := filepath.Join(inst.TransportDir, currentStreamName)
+		if _, err := os.Stat(current); os.IsNotExist(err) {
+			// Users can attach before the first prompt; follow the name when
+			// a new isolated stream is published.
+			_ = os.Symlink(outputJSONLName, current)
+		}
+		return exec.Command("tail", "-F", current)
+	}
 	return exec.Command("tail", "-f", outputPath(inst))
 }
 

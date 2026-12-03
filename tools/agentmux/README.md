@@ -385,7 +385,8 @@ agentmux wait repo-scout --timeout 2m --collect --json
 - 两者通过 stdin 接收任务。agentmux 为 Cursor 增加 `-p` 和 `--trust`，为两个 CLI 设置 `--output-format stream-json`。Antigravity 的 `-p/--print/--prompt` 消费一个参数，放进模板会阻断 stdin。显式续接、交互选项、位置参数和冲突的输出格式会在启动前报错。
 - Cursor 写入角色需要明确设置 `--force`（也支持 `-f` 或 `--yolo`），并使用允许写入的模式。Antigravity 的 CLI 权限规则、`--settings` 或 `--mode accept-edits` 决定写入权限；需要审查的动作可能在 headless 模式直接被拒绝。`--mode plan` 只提供规划行为，读写权限由 CLI 规则控制。
 - 检查 `data.turn_state` 和 `data.last_error` 判断任务结果。`ok: true` 表示 agentmux 成功完成了调用。失败或协议断流时仍可读到部分输出。会话 ID 不匹配时，原实例阻止下一次续接，应创建新实例并补充上下文。
-- Cursor 认证使用 CLI 登录，或在调用 agentmux 的环境中设置 `CURSOR_API_KEY`。模板命令中的 `--api-key`、`-H` 和 `--header` 会被拒绝，配置中的 `env.CURSOR_API_KEY` 也会被拒绝。已有模板把 `-m` 写作模型参数时，agentmux 将它转换成 `--model`。
+- Cursor 认证使用 CLI 登录，或从调用进程继承 `CURSOR_API_KEY`、`CURSOR_AUTH_TOKEN` 等 CLI 支持的认证变量。模板中的密钥、令牌、请求头和其他凭据配置会被拒绝。升级时会脱敏可识别的旧启动记录，并禁用包含明文凭据的旧启动脚本。已有模板把 `-m` 写作模型参数时，agentmux 将它转换成 `--model`。
+- 每次 Antigravity/Cursor 启动尝试有独立的 stdout、stderr 和退出码文件。脱离进程组的子进程可能继续运行，其迟到输出留在所属尝试的文件中；`halt` 的信号范围是实例当前进程组。
 - `capture --json` 可读取 `progress`、`resume_available`、`usage_known` 和 `usage_complete`。Cursor 的 `result.usage` 表示当前 prompt 的用量；没有终局用量时使用已报告的模型调用用量。`--scope session` 汇总本 transport 记录的轮次。若有轮次用量缺失，`usage_complete` 为 false。
 - 结构化 harness 的精简结果有可观察证据时带 `execution`，包括模型轮次、工具数、命令、目标路径和明确拒绝动作。Antigravity 返回结构化结果时提供 `structured_output`。完整事件用 `--raw` 或 `attach` 检查。
 
@@ -537,7 +538,7 @@ agentmux list --all --json
 6. `codex-cli-execjson` 读取 `codex exec --json` 写入的 `output.jsonl`，文本模式只输出聚合后的 `content`
 7. `capture --json` 对 TUI harness 返回屏幕字段；对结构化 harness 默认只返回 `content`、`usage`、`turns`、`last_error`、`next_cursor` 等状态字段，不含逐条 `messages`——`--trace`、`--raw`、显式 `--history`、`--since`、`--new` 中任意一个都会带回 `messages`（`claude-code-ndjson` 额外有 `claude_session_id`；`codex-cli-execjson` 额外有 `thread_id`、`turn_state`）
 8. TUI harness 下 `--history` 控制向上抓取的历史行数；结构化 harness 下表示最近 N 条归一化消息，同时隐含开启 `messages`
-9. `--since <cursor>` 显式传游标；`--new` 效果相同，但游标由 agentmux 记在实例上并自动前移，调用方不用来回传递（两者互斥）
+9. `--since <cursor>` 显式传游标；`--new` 效果相同，但游标由 agentmux 记在实例上并自动前移，调用方不用来回传递（两者互斥）。增量读取需要省略 `--history` 或使用 `--history 0`。新游标绑定当前实例会话，同名重建后需重新读取。
 10. `capture` 的主要职责是读输出，不是做状态查询，也不是等待接口
 11. 若只想获知某个实例当前状态，应使用 `inspect --json`
 12. 若需要等待 agent 完成工作，应先执行 `wait`

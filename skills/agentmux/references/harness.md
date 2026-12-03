@@ -53,7 +53,7 @@
 ### Antigravity 与 Cursor
 
 - 默认调查模板是 `agy-scout` 和 `cursor-scout`；先用 `template list --json` 确认本机已配置。Cursor 的 `auto`、固定在命令里的模型和显式 `effort=` 保留原设置。需要自动注入 effort 时用模板或 `--model` 指定一个支持该档位的具体模型。
-- 模板命令用普通 CLI 前缀。agentmux 设置 stream-json 和按 ID 续接。Antigravity 的 `-p/--print/--prompt` 会消费字符串，需省略；Cursor 的 `-p` 和 `--trust` 由 agentmux 补齐。Cursor 通过 CLI 登录或调用进程的 `CURSOR_API_KEY` 认证；不要把密钥或请求头写进模板命令。
+- 模板命令用普通 CLI 前缀。agentmux 设置 stream-json 和按 ID 续接。Antigravity 的 `-p/--print/--prompt` 会消费字符串，需省略；Cursor 的 `-p` 和 `--trust` 由 agentmux 补齐。Cursor 通过 CLI 登录或继承调用进程的认证变量（如 `CURSOR_API_KEY` 或 `CURSOR_AUTH_TOKEN`）。密钥与请求头须放在调用环境或 CLI 的本机登录配置里。
 - 执行写入任务前核对角色的 CLI 权限。Cursor 的 print 模式可能只提出修改，授权的写入模板配置 `--force`（也可用 `-f` 或 `--yolo`）并选择允许写入的模式。Antigravity 的 headless 模式可能拒绝需要审查的操作，权限由 CLI 规则配置。`--mode plan` 提供规划指令，实际读写仍取决于权限规则。
 - 对两个 harness，先读 `turn_state`、`last_error` 和 `resume_available`。如果会话校验失败或无法续接，创建新实例并补充必要上下文。
 
@@ -89,3 +89,5 @@
 对于每轮启动进程的 harness，`wait` 表示已等到结束。用 `wait --collect --json` 或 `capture --json` 读取 `turn_state` 与 `last_error`。失败轮次也可能带回部分内容和工具证据。
 
 精简 JSON 中的 `execution` 汇总所选范围内能观察到的模型轮次、工具调用、命令、目标路径和拒绝动作。无需读取逐事件 trace 就能查看这些证据。需要核实编辑结果时直接检查文件。
+
+增量读取时省略 `--history` 或使用 `--history 0`。首次 `capture --new` 从当前实例会话的记录开头读取。新游标绑定实例会话，同名实例重建后从新会话重新读取。并发发送新 turn 使旧等待或收集返回 `instance_changed` 时，先用 `inspect` 确认当前实例，再决定是否收集或重试任务。

@@ -54,12 +54,14 @@ func (e *Execution) AddDenial(reason string) {
 	}
 }
 
-// ReadDenials accepts string notices and the tool_name/tool_input objects
-// emitted in Claude result.permission_denials. Only project the tool subject.
+// ReadDenials projects string notices and structured tool subjects.
 func (e *Execution) ReadDenials(raw json.RawMessage) {
 	var entries []json.RawMessage
 	if json.Unmarshal(raw, &entries) != nil {
-		return
+		if !json.Valid(raw) {
+			return
+		}
+		entries = []json.RawMessage{raw}
 	}
 	for _, entry := range entries {
 		var text string
@@ -68,18 +70,22 @@ func (e *Execution) ReadDenials(raw json.RawMessage) {
 			continue
 		}
 		var denial struct {
-			ToolName    string      `json:"tool_name"`
-			Tool        string      `json:"tool"`
-			Name        string      `json:"name"`
-			ToolInput   ToolSubject `json:"tool_input"`
-			Input       ToolSubject `json:"input"`
-			Description string      `json:"description"`
-			Reason      string      `json:"reason"`
+			ToolName    string          `json:"tool_name"`
+			Action      json.RawMessage `json:"action"`
+			DisplayName string          `json:"display_name"`
+			Tool        string          `json:"tool"`
+			Name        string          `json:"name"`
+			ToolInput   ToolSubject     `json:"tool_input"`
+			Input       ToolSubject     `json:"input"`
+			Description string          `json:"description"`
+			Reason      string          `json:"reason"`
 			ToolSubject
 		}
 		if json.Unmarshal(entry, &denial) == nil {
-			name := firstNonblank(denial.ToolName, denial.Tool, denial.Name)
-			subject := firstNonblank(denial.ToolInput.String(), denial.Input.String(), denial.Description, denial.Reason, denial.ToolSubject.String())
+			var action string
+			_ = json.Unmarshal(denial.Action, &action)
+			name := firstNonblank(denial.ToolName, denial.Tool, denial.Name, action)
+			subject := firstNonblank(denial.ToolInput.String(), denial.Input.String(), denial.DisplayName, denial.Description, denial.Reason, denial.ToolSubject.String())
 			e.AddDenial(strings.TrimSpace(name + " " + subject))
 		}
 	}

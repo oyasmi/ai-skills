@@ -34,8 +34,9 @@ func cursorTool(r streamRecord) (string, streamRecord, streamRecord) {
 func cursorToolStatus(r, result streamRecord) capture.CommandFact {
 	// Some revisions wrap exit codes in a tagged success/rejected object.
 	success := field[streamRecord](result, "success")
+	failure := field[streamRecord](result, "failure")
 	var exit *int
-	for _, source := range []streamRecord{result, success, r} {
+	for _, source := range []streamRecord{result, failure, success, r} {
 		for _, key := range []string{"exit_code", "exitCode"} {
 			if exit = field[*int](source, key); exit != nil {
 				break
@@ -47,7 +48,7 @@ func cursorToolStatus(r, result streamRecord) capture.CommandFact {
 	}
 	var failed *bool
 	switch {
-	case field[bool](r, "is_error") || cursorToolDenied(result) || present(result["error"]) || present(result["failure"]):
+	case field[bool](r, "is_error") || cursorToolDenied(result) || cursorToolFailure(result):
 		value := true
 		failed = &value
 	case exit != nil:
@@ -61,7 +62,16 @@ func cursorToolStatus(r, result streamRecord) capture.CommandFact {
 }
 
 func cursorToolDenied(result streamRecord) bool {
-	return present(result["rejected"]) || present(result["permission_denied"])
+	return reported(result["rejected"]) || reported(result["permission_denied"]) || reported(result["permissionDenied"])
+}
+
+func cursorToolFailure(result streamRecord) bool {
+	return reported(result["error"]) || reported(result["failure"]) || reported(result["timeout"]) ||
+		reported(result["spawnError"]) || reported(result["spawn_error"])
+}
+
+func reported(raw json.RawMessage) bool {
+	return present(raw) && string(raw) != "false" && string(raw) != `""`
 }
 
 func present(raw json.RawMessage) bool {
@@ -71,6 +81,12 @@ func present(raw json.RawMessage) bool {
 func (p *streamParser) cursorRecord(r streamRecord) NormalizedMessage {
 	kind := field[string](r, "type")
 	subtype := field[string](r, "subtype")
+	callID := firstString(r, "model_call_id")
+	retry := kind == "retry" && subtype == "starting"
+	p.flushCursorText(kind, callID, retry)
+	if retry {
+		p.finishCursorSegment()
+	}
 	if id := firstString(r, "model_call_id"); id != "" {
 		switch kind {
 		case "assistant", "tool_call", "usage":
@@ -138,7 +154,6 @@ func (p *streamParser) cursorRecord(r streamRecord) NormalizedMessage {
 		p.execution.ReadDenials(r["permission_denials"])
 		p.execution.ReadDenials(r["denied_actions"])
 		p.usage, p.usageKnown = cursorUsage(r)
-		p.usageComplete = p.usageKnown
 		p.terminal = TurnCompleted
 		if field[bool](r, "is_error") || (subtype != "" && subtype != "success") ||
 			(subtype == "" && field[*string](r, "result") == nil && field[*bool](r, "is_error") == nil) {
@@ -151,6 +166,7 @@ func (p *streamParser) cursorRecord(r streamRecord) NormalizedMessage {
 		} else {
 			p.error = ""
 		}
+		p.usageComplete = p.usageKnown && p.terminal == TurnCompleted
 		text := p.error
 		if text == "" && p.completeText == "" {
 			text = p.resultText
@@ -161,22 +177,50 @@ func (p *streamParser) cursorRecord(r streamRecord) NormalizedMessage {
 	}
 }
 
-// Timestamped assistant frames without a call ID are deltas. A frame with a
-// call ID flushes the buffered text for that segment; a frame without either
-// field is the complete assistant message. Keep snapshots out of the delta
-// stream to avoid replaying the same words.
-func (p *streamParser) observeCursorText(r streamRecord, text string) string {
-	switch {
-	case firstString(r, "model_call_id") != "":
-		replayed := p.cursorDeltas.String() == text
-		p.cursorBuffered.WriteString(text)
-		p.cursorDeltas.Reset()
-		if replayed {
-			return "replay"
+// The original CLI flushes buffered assistant text immediately before a
+// tool/model-call boundary and before a retry. A retry flush can lack a call
+// ID. Delay classifying one frame so the following event and accumulated
+// prefix can distinguish a snapshot from a regular delta.
+func (p *streamParser) flushCursorText(kind, callID string, retry bool) {
+	text, id, traceIndex := p.cursorPending, p.cursorPendingID, p.cursorPendingTrace
+	p.cursorPending, p.cursorPendingID, p.cursorPendingTrace = "", "", -1
+	if text == "" {
+		return
+	}
+	prefix := p.cursorDeltas.String()
+	modelBoundary := callID != "" && (id == "" || id == callID) && (kind == "tool_call" || kind == "usage")
+	boundary := retry || kind == "interaction_query" || modelBoundary
+	replayed := id != "" && p.cursorLastDeltaID == "" && text == prefix
+	if replayed || (boundary && strings.HasPrefix(text, prefix)) {
+		if traceIndex >= 0 {
+			if text == prefix {
+				p.messages[traceIndex].ContentType = "replay"
+			} else {
+				p.messages[traceIndex].Text = strings.TrimPrefix(text, prefix)
+			}
 		}
-		return "text"
-	case r["timestamp_ms"] != nil:
-		p.cursorDeltas.WriteString(text)
+		p.cursorDeltas.WriteString(strings.TrimPrefix(text, prefix))
+		p.finishCursorSegment()
+		return
+	}
+	p.cursorDeltas.WriteString(text)
+	p.cursorLastDeltaID = id
+	if boundary {
+		p.finishCursorSegment()
+	}
+}
+
+func (p *streamParser) finishCursorSegment() {
+	p.cursorBuffered.WriteString(p.cursorDeltas.String())
+	p.cursorDeltas.Reset()
+	p.cursorLastDeltaID = ""
+}
+
+func (p *streamParser) observeCursorText(r streamRecord, text string) string {
+	id := firstString(r, "model_call_id")
+	switch {
+	case id != "" || r["timestamp_ms"] != nil:
+		p.cursorPending, p.cursorPendingID = text, id
 		return "text_delta"
 	case strings.TrimSpace(text) != "":
 		replayed := p.cursorBuffered.String()+p.cursorDeltas.String() == text
@@ -184,6 +228,7 @@ func (p *streamParser) observeCursorText(r streamRecord, text string) string {
 		p.cursorMessages++
 		p.cursorDeltas.Reset()
 		p.cursorBuffered.Reset()
+		p.cursorLastDeltaID = ""
 		if replayed {
 			return "replay"
 		}
@@ -192,12 +237,15 @@ func (p *streamParser) observeCursorText(r streamRecord, text string) string {
 }
 
 func (p *streamParser) finishCursor() {
+	p.flushCursorText("", "", false)
 	partial := p.cursorBuffered.String() + p.cursorDeltas.String()
 	switch {
 	case p.terminal == "" && strings.TrimSpace(partial) != "":
 		p.content = partial
 	case p.completeText != "":
 		p.content = p.completeText
+	case p.terminal == TurnFailed && strings.TrimSpace(partial) != "":
+		p.content = partial
 	case strings.TrimSpace(p.resultText) != "":
 		p.content = p.resultText
 	}

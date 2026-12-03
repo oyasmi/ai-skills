@@ -120,3 +120,20 @@ func TestCursorNormalizesShortModelInTemplatesAndSavedCommands(t *testing.T) {
 		}
 	}
 }
+
+func TestCursorRejectsPersistedCredentialEnvironment(t *testing.T) {
+	for _, name := range []string{"CURSOR_AUTH_TOKEN", "CURSOR_AUTH_HEADERS", "HTTP_AUTHORIZATION", "CUSTOM_ACCESS_TOKEN"} {
+		if err := ValidateCursorEnv(map[string]string{name: "synthetic-test-value"}); err == nil || strings.Contains(err.Error(), "synthetic-test-value") {
+			t.Errorf("%s: credential was accepted or disclosed: %v", name, err)
+		}
+	}
+}
+
+func TestCursorRedactsEscapedTokenInJSONKeysAndValues(t *testing.T) {
+	const data = `{"\u0073ynthetic":"prefix s\u0079nthetic suffix","status":"okay"}`
+	clean := RedactJSONValues([]byte(data), []string{"synthetic"})
+	const want = `{"**************":"****************************","status":"okay"}`
+	if string(clean) != want || len(clean) != len(data) {
+		t.Fatalf("unexpected redacted frame %s", clean)
+	}
+}
