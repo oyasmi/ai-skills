@@ -52,4 +52,25 @@ public class CommandModelTests
         Assert.Equal(expected, command.IsLongRunning);
         Assert.Equal(cmdType == "one-shot", command.IsOneShot);
     }
+
+    [Theory]
+    [InlineData(0, "0s")]
+    [InlineData(59, "59s")]
+    [InlineData(60, "1m 0s")]
+    [InlineData(3599, "59m 59s")]
+    [InlineData(3600, "1h 0m")]
+    [InlineData(3661, "1h 1m")]
+    [InlineData(-5, "-5s")]
+    public void Duration_formats_elapsed_seconds(int seconds, string expected)
+    {
+        var start = new DateTime(2024, 1, 1, 0, 0, 0);
+        var entry = new CommandHistory { StartTime = start, EndTime = start.AddSeconds(seconds) };
+        Assert.Equal(expected, entry.Duration);
+    }
+
+    [Fact]
+    public void Duration_is_null_until_the_run_ends()
+    {
+        Assert.Null(new CommandHistory { StartTime = DateTime.UnixEpoch }.Duration);
+    }
 }

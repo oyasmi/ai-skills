@@ -3,10 +3,15 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/oyasmi/ai-skills/tools/aiquota/internal/quota"
@@ -41,7 +46,15 @@ func TestFilterProvidersMatchesBrandAndInstanceID(t *testing.T) {
 	}
 }
 
-const disabledProviders = `{"claudeEnabled":false,"codexEnabled":false}`
+const disabledProviderFlags = `
+	"claudeEnabled": false,
+	"codexEnabled": false,
+	"antigravityEnabled": false,
+	"geminiEnabled": false,
+	"cursorEnabled": false,
+	"zaiEnabled": false`
+
+const disabledProviders = "{" + disabledProviderFlags + "}"
 
 func writeConfig(t *testing.T, body string) string {
 	t.Helper()
@@ -54,14 +67,17 @@ func writeConfig(t *testing.T, body string) string {
 
 func captureRun(t *testing.T, args ...string) (int, string, string) {
 	t.Helper()
+	t.Setenv("AIQUOTA_CACHE_DIR", t.TempDir())
 	stdout, err := os.CreateTemp(t.TempDir(), "stdout")
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer stdout.Close()
 	stderr, err := os.CreateTemp(t.TempDir(), "stderr")
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer stderr.Close()
 	code := run(args, stdout, stderr)
 	if _, err := stdout.Seek(0, io.SeekStart); err != nil {
 		t.Fatal(err)
@@ -148,11 +164,90 @@ func TestRunJSONEmptyProviderList(t *testing.T) {
 	}
 }
 
-func TestRunProviderFilterMissExitsBeforeFetch(t *testing.T) {
-	path := writeConfig(t, disabledProviders)
-	code, out, errOut := captureRun(t, "-config", path, "-provider", " , claude , ", "-timeout", "50ms")
+func TestRunProviderFilterUsesOnlyTheMatchingLocalProvider(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.Method != http.MethodGet || r.URL.Path != "/quota" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"used":12.5}`))
+	}))
+	defer server.Close()
+
+	// Provider clients clone the default transport. Restrict those clones to
+	// the fake endpoint even if provider selection or proxy handling regresses.
+	original := http.DefaultTransport
+	transport := original.(*http.Transport).Clone()
+	transport.Proxy = nil
+	localAddr := server.Listener.Addr().String()
+	dial := transport.DialContext
+	var blocked atomic.Int32
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr != localAddr {
+			blocked.Add(1)
+			return nil, fmt.Errorf("unexpected network destination %q", addr)
+		}
+		return dial(ctx, network, addr)
+	}
+	http.DefaultTransport = transport
+	t.Cleanup(func() {
+		http.DefaultTransport = original
+		if got := blocked.Load(); got != 0 {
+			t.Errorf("attempted %d requests outside the fake endpoint", got)
+		}
+	})
+
+	body := fmt.Sprintf(`{%s,
+		"customProviders": [{
+			"id": "local",
+			"displayName": "Test provider",
+			"url": %q,
+			"method": "GET",
+			"enabled": true,
+			"autoDetect": false,
+			"useProxy": false,
+			"windows": [{"label": "5h", "usedPath": "used"}]
+		}]
+	}`, disabledProviderFlags, server.URL+"/quota")
+	path := writeConfig(t, body)
+
+	code, out, errOut := captureRun(t, "-config", path, "-provider", " , claude , ", "-timeout", "2s", "-json")
 	if code != 2 || out != "" || !strings.Contains(errOut, "未匹配到任何已启用渠道") {
-		t.Fatalf("exit %d stdout %q stderr %q", code, out, errOut)
+		t.Fatalf("miss: exit %d stdout %q stderr %q", code, out, errOut)
+	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("filter miss contacted the provider %d times", got)
+	}
+
+	code, out, errOut = captureRun(t, "-config", path, "-provider", " custom:local ", "-json", "-timeout", "2s")
+	if code != 0 || errOut != "" {
+		t.Fatalf("hit: exit %d stderr %q stdout %q", code, errOut, out)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("filter hit made %d requests, want 1", got)
+	}
+	var payload struct {
+		OK        bool `json:"ok"`
+		Providers []struct {
+			ID      string         `json:"id"`
+			Name    string         `json:"name"`
+			State   quota.State    `json:"state"`
+			Windows []quota.Window `json:"windows"`
+		} `json:"providers"`
+	}
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("unmarshal %q: %v", out, err)
+	}
+	if !payload.OK || len(payload.Providers) != 1 {
+		t.Fatalf("payload = %+v", payload)
+	}
+	got := payload.Providers[0]
+	if got.ID != "custom:local" || got.Name != "Test provider" || got.State != quota.StateOK ||
+		len(got.Windows) != 1 || got.Windows[0].Label != "5h" || got.Windows[0].UsedPercent != 12.5 {
+		t.Fatalf("provider = %+v", got)
 	}
 }
 

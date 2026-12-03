@@ -15,6 +15,7 @@ trap cleanup EXIT
 
 export HOME="$tmp/user with spaces"
 export FAKE_DISPLAY="$tmp/display"
+unset FAKE_DISPLAY_FAIL
 mkdir "$HOME"
 printf 'on\n' > "$FAKE_DISPLAY"
 settings="$HOME/Library/Application Support/stillcolor-cli/dithering"

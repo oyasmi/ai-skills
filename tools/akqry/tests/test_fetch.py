@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from akqry import serializers
+from akqry import cache, serializers
 from akqry.cli import _handle, build_parser
 from akqry.errors import AkqryError
 
@@ -20,7 +20,22 @@ def _fetch(root: str, *extra: str) -> list[str]:
     return ["fetch", "stock_demo", "--akshare-path", root, "--require-columns", "日期,收盘", *extra]
 
 
-def test_fetch_writes_artifact_sidecar_and_full_provenance(fake_akshare: str, tmp_path: Path) -> None:
+def _assert_cached_artifact(root: Path, cache_info: dict, output: Path, tmp_path: Path) -> None:
+    assert cache_info["enabled"] is True
+    assert cache_info["hit"] is False
+    key = cache_info["key"]
+    assert isinstance(key, str) and len(key) == 64
+    entry = cache.load(root, key, ttl=-1, require_data=True)
+    assert entry is not None
+    cached = Path(entry["data_path"]).resolve()
+    assert cached.is_relative_to(root.resolve())
+    assert cached.is_relative_to(tmp_path.resolve())
+    assert cached.read_bytes() == output.read_bytes()
+
+
+def test_fetch_writes_artifact_sidecar_and_full_provenance(
+    fake_akshare: str, tmp_path: Path, isolated_akqry_env
+) -> None:
     output = tmp_path / "result.jsonl"
     payload = _run(_fetch(fake_akshare, "--arg", "symbol=000001", "--output", str(output)))
 
@@ -34,8 +49,25 @@ def test_fetch_writes_artifact_sidecar_and_full_provenance(fake_akshare: str, tm
     assert provenance["akqry_version"] and provenance["akshare_version"] == "test"
     assert provenance["source_url"] == "https://example.invalid/demo"
     assert provenance["options"]["require_columns"] == ["日期", "收盘"]
-    assert provenance["cache"] == {"hit": False, "key": None, "enabled": False}
+    _assert_cached_artifact(isolated_akqry_env.cache, provenance["cache"], output, tmp_path)
+    assert isolated_akqry_env.call_log.resolve().is_relative_to(tmp_path.resolve())
+    assert isolated_akqry_env.call_log.read_text(encoding="utf-8").splitlines() == ["000001"]
     assert payload["result"]["sha256"] == sidecar["result"]["sha256"]
+
+
+def test_unset_cache_dir_disables_cache_inside_tmp(
+    fake_akshare: str, tmp_path: Path, monkeypatch, isolated_akqry_env
+) -> None:
+    monkeypatch.delenv("AKQRY_CACHE_DIR", raising=False)
+    output = tmp_path / "result.jsonl"
+    payload = _run(_fetch(fake_akshare, "--arg", "symbol=000001", "--output", str(output)))
+
+    sidecar = json.loads((tmp_path / "result.jsonl.meta.json").read_text(encoding="utf-8"))
+    assert payload["ok"] is True
+    assert sidecar["provenance"]["cache"] == {"hit": False, "key": None, "enabled": False}
+    assert not isolated_akqry_env.cache.exists()
+    assert output.resolve().is_relative_to(tmp_path.resolve())
+    assert isolated_akqry_env.call_log.read_text(encoding="utf-8").splitlines() == ["000001"]
 
 
 def test_fetch_refuses_empty_result_with_a_hint(fake_akshare: str) -> None:
@@ -99,20 +131,25 @@ def test_parquet_without_an_engine_fails_before_the_call(fake_akshare: str, tmp_
     assert not log.exists()
 
 
-def test_batch_fetch_writes_one_artifact_and_sidecar_per_value(fake_akshare: str, tmp_path: Path, monkeypatch) -> None:
-    log = tmp_path / "calls.log"
-    monkeypatch.setenv("AKQRY_TEST_CALL_LOG", str(log))
+def test_batch_fetch_writes_one_artifact_and_sidecar_per_value(
+    fake_akshare: str, tmp_path: Path, isolated_akqry_env
+) -> None:
     payload = _run(_fetch(fake_akshare, "--for-each", "symbol=000001,600519", "--output", str(tmp_path / "{}.jsonl")))
 
     assert payload["ok"] is True
     assert payload["result"]["kind"] == "batch"
     assert (payload["result"]["succeeded"], payload["result"]["failed"]) == (2, 0)
-    assert log.read_text(encoding="utf-8").split() == ["000001", "600519"]
+    log = isolated_akqry_env.call_log.resolve()
+    assert log.is_relative_to(tmp_path.resolve())
+    assert log.read_text(encoding="utf-8").splitlines() == ["000001", "600519"]
     for symbol in ("000001", "600519"):
-        assert (tmp_path / f"{symbol}.jsonl").is_file()
+        output = tmp_path / f"{symbol}.jsonl"
+        assert json.loads(output.read_text(encoding="utf-8").splitlines()[0])["代码"] == symbol
         sidecar = json.loads((tmp_path / f"{symbol}.jsonl.meta.json").read_text(encoding="utf-8"))
-        assert sidecar["provenance"]["parameters"]["symbol"] == symbol
-        assert sidecar["provenance"]["label"] == symbol
+        provenance = sidecar["provenance"]
+        assert provenance["parameters"]["symbol"] == symbol
+        assert provenance["label"] == symbol
+        _assert_cached_artifact(isolated_akqry_env.cache, provenance["cache"], output, tmp_path)
 
 
 def test_batch_keeps_successes_and_reports_failures(fake_akshare: str, tmp_path: Path) -> None:

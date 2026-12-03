@@ -4,25 +4,46 @@ using Xunit;
 
 namespace CmdMgr.Tests;
 
+[CollectionDefinition("CmdMgrDatabase", DisableParallelization = true)]
+public sealed class CmdMgrDatabaseCollection
+{
+}
+
 /// <summary>
-/// Database() always opens ApplicationData/CmdMgr. Each test points
-/// XDG_CONFIG_HOME at its own temp directory and aborts if that redirect did
-/// not take, so a run cannot create cmd_mgr.db in the real user profile.
+/// Database opens ApplicationData/CmdMgr. Only run the database tests when
+/// ApplicationData resolves to the temporary directory created by the test.
 /// </summary>
+[Collection("CmdMgrDatabase")]
 public sealed class DatabaseTests : IDisposable
 {
+    private readonly string _variable = OperatingSystem.IsWindows() ? "APPDATA" : "XDG_CONFIG_HOME";
+    private readonly string? _originalValue;
     private readonly string _root;
+    private readonly string? _skipReason;
 
     public DatabaseTests()
     {
-        _root = Path.Combine(Path.GetTempPath(), "cmdmgr-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(_root);
-        Environment.SetEnvironmentVariable("XDG_CONFIG_HOME", _root);
-        var actual = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-        if (!string.Equals(actual, _root, StringComparison.Ordinal))
+        _originalValue = Environment.GetEnvironmentVariable(_variable);
+        _root = Directory.CreateTempSubdirectory("cmdmgr-").FullName;
+        if (_originalValue == "")
         {
-            throw new InvalidOperationException(
-                $"Refusing to open a database: ApplicationData is '{actual}', not '{_root}'.");
+            // On .NET 8, setting an environment variable to "" removes it.
+            _skipReason = $"Cannot restore the empty {_variable} value with the .NET 8 environment API.";
+            return;
+        }
+        try
+        {
+            Environment.SetEnvironmentVariable(_variable, _root);
+            var actual = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            if (!string.Equals(actual, _root, StringComparison.Ordinal))
+            {
+                _skipReason = $"Setting {_variable} did not redirect ApplicationData to '{_root}' (resolved to '{actual}').";
+            }
+        }
+        catch
+        {
+            Dispose();
+            throw;
         }
     }
 
@@ -30,26 +51,36 @@ public sealed class DatabaseTests : IDisposable
     {
         try
         {
-            Directory.Delete(_root, recursive: true);
+            if (_originalValue != "")
+                Environment.SetEnvironmentVariable(_variable, _originalValue);
+            if (_skipReason is null)
+                SqliteConnection.ClearAllPools();
         }
-        catch (IOException)
+        finally
         {
-            // A failed test may still be holding the file. Leave the temp root;
-            // it is outside the repository and the user profile.
+            Directory.Delete(_root, recursive: true);
         }
     }
 
+    private void RequireIsolation() => Skip.If(_skipReason is not null, _skipReason ?? "");
+
+    // SQLite result codes exposed by SqliteException.
+    private const int SqliteConstraint = 19;
+    private const int SqliteConstraintForeignKey = 787;
+    private const int SqliteCantOpen = 14;
+    private const int SqliteNotADb = 26;
+
     private string DbPath => Path.Combine(_root, "CmdMgr", "cmd_mgr.db");
 
-    [Fact]
+    [SkippableFact]
     public void Fresh_database_is_empty_wal_and_lives_under_the_temp_root()
     {
+        RequireIsolation();
         using (var db = new Database())
         {
             Assert.Empty(db.GetAllCommands());
         }
 
-        Assert.StartsWith(_root + Path.DirectorySeparatorChar, DbPath, StringComparison.Ordinal);
         Assert.True(File.Exists(DbPath));
 
         using var conn = OpenRaw();
@@ -58,9 +89,10 @@ public sealed class DatabaseTests : IDisposable
         Assert.Equal("wal", cmd.ExecuteScalar()?.ToString());
     }
 
-    [Fact]
+    [SkippableFact]
     public void Commands_round_trip_quotes_blank_directories_and_reopen()
     {
+        RequireIsolation();
         int id;
         using (var db = new Database())
         {
@@ -84,15 +116,18 @@ public sealed class DatabaseTests : IDisposable
         Assert.Null(again.WorkingDirectory);
     }
 
-    [Fact]
+    [SkippableFact]
     public void History_orders_by_start_preserves_text_and_cascades_on_delete()
     {
+        RequireIsolation();
         using var db = new Database();
         var commandId = db.AddCommand("job", "echo ok", "one-shot", null);
         var later = new DateTime(2024, 5, 6, 7, 8, 9, DateTimeKind.Unspecified).AddMilliseconds(123);
         var earlier = new DateTime(2024, 1, 1, 0, 0, 0, DateTimeKind.Unspecified);
-        var laterId = db.AddHistoryEntry(commandId, later, "running");
+        // Insert the earlier row first. Without ORDER BY start_time DESC the
+        // query follows rowid and this assertion fails.
         var earlierId = db.AddHistoryEntry(commandId, earlier, "running");
+        var laterId = db.AddHistoryEntry(commandId, later, "running");
         var end = later.AddSeconds(90);
         db.UpdateHistoryEntry(laterId, end, "success", "line\nO'Hara\t尾");
         db.UpdateHistoryEntry(123456, end, "failed", "ignored");
@@ -114,18 +149,21 @@ public sealed class DatabaseTests : IDisposable
         Assert.Empty(db.GetHistory(commandId));
     }
 
-    [Fact]
+    [SkippableFact]
     public void History_for_an_unknown_command_is_rejected_by_the_foreign_key()
     {
+        RequireIsolation();
         using var db = new Database();
-        var ex = Assert.ThrowsAny<Exception>(() =>
+        var ex = Assert.Throws<SqliteException>(() =>
             db.AddHistoryEntry(404, new DateTime(2024, 1, 1), "running"));
-        Assert.Contains("FOREIGN KEY", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(SqliteConstraint, ex.SqliteErrorCode);
+        Assert.Equal(SqliteConstraintForeignKey, ex.SqliteExtendedErrorCode);
     }
 
-    [Fact]
+    [SkippableFact]
     public void Legacy_schema_gains_working_directory_without_losing_rows()
     {
+        RequireIsolation();
         Directory.CreateDirectory(Path.GetDirectoryName(DbPath)!);
         using (var conn = OpenRaw())
         {
@@ -167,9 +205,10 @@ public sealed class DatabaseTests : IDisposable
         Assert.Equal(1, Convert.ToInt32(columns.ExecuteScalar()));
     }
 
-    [Fact]
+    [SkippableFact]
     public void Commands_are_listed_newest_created_at_first()
     {
+        RequireIsolation();
         int olderId;
         int newerId;
         using (var db = new Database())
@@ -197,9 +236,10 @@ public sealed class DatabaseTests : IDisposable
         Assert.Equal([newerId, olderId], ordered.Select(command => command.Id).ToArray());
     }
 
-    [Fact]
+    [SkippableFact]
     public void Unparseable_created_at_falls_back_to_now()
     {
+        RequireIsolation();
         using (var db = new Database())
         {
             db.AddCommand("broken", "echo", "one-shot", null);
@@ -219,39 +259,31 @@ public sealed class DatabaseTests : IDisposable
         Assert.InRange(created, before.AddSeconds(-1), after.AddSeconds(1));
     }
 
-    [Fact]
-    public void Corrupt_file_and_directory_path_fail_without_leaving_the_temp_root()
+    [SkippableFact]
+    public void Corrupt_file_is_rejected_without_overwriting_it()
     {
+        RequireIsolation();
         Directory.CreateDirectory(Path.GetDirectoryName(DbPath)!);
         File.WriteAllText(DbPath, "this is not a database");
-        var corrupt = Assert.ThrowsAny<Exception>(() => new Database());
-        Assert.Contains("database", corrupt.ToString(), StringComparison.OrdinalIgnoreCase);
-        Assert.StartsWith(_root, DbPath, StringComparison.Ordinal);
+        var corrupt = Assert.Throws<SqliteException>(() =>
+        {
+            using var db = new Database();
+        });
+        Assert.Equal(SqliteNotADb, corrupt.SqliteErrorCode);
+        Assert.Equal("this is not a database", File.ReadAllText(DbPath));
+    }
 
-        File.Delete(DbPath);
+    [SkippableFact]
+    public void Directory_at_database_path_is_rejected()
+    {
+        RequireIsolation();
         Directory.CreateDirectory(DbPath);
-        Assert.ThrowsAny<Exception>(() => new Database());
-    }
-
-    [Theory]
-    [InlineData(0, "0s")]
-    [InlineData(59, "59s")]
-    [InlineData(60, "1m 0s")]
-    [InlineData(3599, "59m 59s")]
-    [InlineData(3600, "1h 0m")]
-    [InlineData(3661, "1h 1m")]
-    [InlineData(-5, "-5s")]
-    public void Duration_formats_elapsed_seconds(int seconds, string expected)
-    {
-        var start = new DateTime(2024, 1, 1, 0, 0, 0);
-        var entry = new CommandHistory { StartTime = start, EndTime = start.AddSeconds(seconds) };
-        Assert.Equal(expected, entry.Duration);
-    }
-
-    [Fact]
-    public void Duration_is_null_until_the_run_ends()
-    {
-        Assert.Null(new CommandHistory { StartTime = DateTime.UnixEpoch }.Duration);
+        var blocked = Assert.Throws<SqliteException>(() =>
+        {
+            using var db = new Database();
+        });
+        Assert.Equal(SqliteCantOpen, blocked.SqliteErrorCode);
+        Assert.True(Directory.Exists(DbPath));
     }
 
     private SqliteConnection OpenRaw()

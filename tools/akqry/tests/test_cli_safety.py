@@ -93,21 +93,31 @@ def test_unexpected_exception_hides_its_message_unless_debug(
     assert "secret-boom" in revealed["error"]["traceback"]
 
 
+@pytest.mark.parametrize("explicit_cache", [False, True], ids=["environment", "flag"])
 def test_doctor_reports_the_runtime_without_calling_interfaces(
-    fake_akshare: str, tmp_path: Path, monkeypatch
+    fake_akshare: str, tmp_path: Path, isolated_akqry_env, explicit_cache: bool
 ) -> None:
-    log = tmp_path / "calls.log"
-    monkeypatch.setenv("AKQRY_TEST_CALL_LOG", str(log))
-    cache = tmp_path / "cache"
-    payload = _run(["doctor", "--akshare-path", fake_akshare, "--cache-dir", str(cache)])
+    cache = tmp_path / "doctor-cache" if explicit_cache else isolated_akqry_env.cache
+    argv = ["doctor", "--akshare-path", fake_akshare]
+    if explicit_cache:
+        argv.extend(["--cache-dir", str(cache)])
+    payload = _run(argv)
 
     assert payload["ok"] is True
     assert payload["result"]["akshare_version"] == "test"
+    assert Path(payload["result"]["akshare_module_path"]) == (
+        Path(fake_akshare) / "akshare" / "__init__.py"
+    ).resolve()
     assert payload["result"]["output_formats_available"]["jsonl"] is True
     assert payload["result"]["output_formats_available"]["csv"] is True
-    assert Path(payload["result"]["cache_dir"]) == cache.resolve()
+    reported = Path(payload["result"]["cache_dir"])
+    assert reported == cache.resolve()
+    assert reported.is_relative_to(tmp_path.resolve())
     assert cache.is_dir()
-    assert not log.exists()
+    assert not list(cache.iterdir())
+    if explicit_cache:
+        assert not isolated_akqry_env.cache.exists()
+    assert not isolated_akqry_env.call_log.exists()
 
 
 @pytest.mark.parametrize(
@@ -278,7 +288,14 @@ def test_output_symlink_is_resolved_before_the_write(fake_akshare: str, tmp_path
     outside = tmp_path / "outside.jsonl"
     outside.write_text("keep-me", encoding="utf-8")
     link = tmp_path / "out.jsonl"
-    link.symlink_to(outside)
+    try:
+        link.symlink_to(outside)
+    except NotImplementedError:
+        pytest.skip("symbolic links are unavailable on this platform")
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        pytest.skip("creating symbolic links requires Windows Developer Mode or the symlink privilege")
 
     with pytest.raises(AkqryError) as raised:
         _run(_fetch(fake_akshare, "--output", str(link)))

@@ -5,7 +5,6 @@ import pytest
 from akqry import docstrings
 from akqry.catalog import discover, domain_for, search
 from akqry.errors import AkqryError
-from akqry.runtime import load_akshare
 
 STOCK_HIST_DOC = """东方财富网-行情首页-沪深京 A 股-每日行情
 https://quote.eastmoney.com/concept/sh603777.html?from=classic
@@ -66,7 +65,10 @@ def test_domains_match_name_segments_not_substrings(name: str, expected: list[st
 
 @pytest.fixture(scope="module")
 def akshare_catalog() -> dict[str, dict]:
-    return discover(load_akshare(None))
+    # Module fixtures run before per-test environment isolation.
+    import akshare
+
+    return discover(akshare)
 
 
 def _names(catalog: dict[str, dict], query: str, domain: str | None, limit: int = 5) -> list[str]:

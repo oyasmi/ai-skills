@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -105,6 +106,23 @@ def fake_akshare(tmp_path: Path) -> str:
         encoding="utf-8",
     )
     return str(package.parent)
+
+
+@dataclass(frozen=True)
+class IsolatedAkqryEnv:
+    cache: Path
+    call_log: Path
+
+
+@pytest.fixture(autouse=True)
+def isolated_akqry_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> IsolatedAkqryEnv:
+    """Keep caller cache, call-log, and AkShare checkout paths out of each test."""
+    cache = tmp_path / "akqry-env-cache"
+    call_log = tmp_path / "akqry-env-call-log"
+    monkeypatch.setenv("AKQRY_CACHE_DIR", str(cache))
+    monkeypatch.setenv("AKQRY_TEST_CALL_LOG", str(call_log))
+    monkeypatch.delenv("AKQRY_AKSHARE_PATH", raising=False)
+    return IsolatedAkqryEnv(cache, call_log)
 
 
 @pytest.fixture(autouse=True)
