@@ -99,4 +99,54 @@ expect_exit 0 "$cli" off
 test "$(cat "$settings")" = off
 test "$(cat "$FAKE_DISPLAY")" = off
 
+# Reject a HOME that is not an absolute directory, without touching the saved policy.
+settings_before=$(cat "$settings")
+display_before=$(cat "$FAKE_DISPLAY")
+expect_exit 1 env HOME=relative "$cli" status
+grep -q 'open settings directory' "$tmp/err"
+expect_exit 1 env HOME= "$cli" status
+expect_exit 1 env -u HOME "$cli" status
+printf 'x' > "$tmp/not-a-home"
+expect_exit 1 env HOME="$tmp/not-a-home" "$cli" status
+test "$(cat "$settings")" = "$settings_before"
+test "$(cat "$FAKE_DISPLAY")" = "$display_before"
+
+# Only the exact records "on\n" and "off\n" are a policy. Recovery rewrites the file.
+printf 'on' > "$settings"
+expect_exit 1 "$cli" apply
+grep -q 'read dithering policy' "$tmp/err"
+test "$(cat "$FAKE_DISPLAY")" = "$display_before"
+printf 'ON\n' > "$settings"
+expect_exit 1 "$cli" status
+: > "$settings"
+expect_exit 1 "$cli" apply
+expect_exit 0 "$cli" off
+test "$(cat "$settings")" = off
+test "$(cat "$FAKE_DISPLAY")" = off
+
+# renameat must replace a symlinked policy, not write through it.
+printf 'SECRET\n' > "$tmp/secret"
+rm -f "$settings"
+ln -s "$tmp/secret" "$settings"
+expect_exit 0 "$cli" off
+test "$(cat "$tmp/secret")" = SECRET
+test ! -L "$settings"
+test "$(cat "$settings")" = off
+test "$(cat "$FAKE_DISPLAY")" = off
+
+lock="$HOME/Library/Application Support/stillcolor-cli/lock"
+rm -f "$lock"
+ln -s "$tmp/secret" "$lock"
+expect_exit 1 "$cli" on
+grep -q 'lock settings' "$tmp/err"
+test "$(cat "$settings")" = off
+test "$(cat "$FAKE_DISPLAY")" = off
+test "$(cat "$tmp/secret")" = SECRET
+rm -f "$lock"
+
+rm -rf "$HOME/Library"
+printf 'x' > "$HOME/Library"
+expect_exit 1 "$cli" status
+grep -q 'open settings directory' "$tmp/err"
+
 printf 'CLI tests passed\n'

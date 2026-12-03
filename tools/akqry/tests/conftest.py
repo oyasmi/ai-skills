@@ -72,6 +72,22 @@ def typed_demo(n: int = 1, labels: list[int] | None = None, enabled: bool = Fals
     return pd.DataFrame({"序号": values})
 
 
+def secret_demo(symbol: str = "000001", api_key: str = "", access_token: str = "") -> pd.DataFrame:
+    """测试数据源-密钥参数
+    https://example.invalid/secret
+    :param symbol: 股票代码
+    :type symbol: str
+    :param api_key: 密钥
+    :type api_key: str
+    :param access_token: 访问令牌
+    :type access_token: str
+    :return: 行情
+    :rtype: pandas.DataFrame
+    """
+    _log(symbol)
+    return pd.DataFrame({"日期": ["2025-01-01"], "代码": [symbol], "收盘": [1.0]})
+
+
 def quality_demo() -> pd.DataFrame:
     """A fixture containing duplicate dates and a non-finite price."""
     return pd.DataFrame({"日期": [20250101, 20250101], "代码": ["X", "X"], "收盘": [1.0, float("inf")]})
@@ -85,7 +101,7 @@ def fake_akshare(tmp_path: Path) -> str:
     package.mkdir(parents=True)
     (package / "data.py").write_text(FAKE_MODULE, encoding="utf-8")
     (package / "__init__.py").write_text(
-        "__version__ = 'test'\nfrom .data import fund_etf_spot_demo, quality_demo, set_demo_token, stock_demo, typed_demo\n",
+        "__version__ = 'test'\nfrom .data import fund_etf_spot_demo, quality_demo, secret_demo, set_demo_token, stock_demo, typed_demo\n",
         encoding="utf-8",
     )
     return str(package.parent)

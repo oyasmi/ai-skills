@@ -13,6 +13,9 @@ macos/CmdMgr.xcodeproj/xcuserdata/
 # Windows / .NET
 windows/CmdMgr/bin/
 windows/CmdMgr/obj/
+windows/CmdMgr.Tests/bin/
+windows/CmdMgr.Tests/obj/
+windows/CmdMgr.Tests/TestResults/
 windows/dist/
 *.suo
 *.user
