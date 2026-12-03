@@ -529,7 +529,8 @@ harness_type: claude-code
 - 以 CLI 可执行文件和受支持的普通 flag 配置 `command`。带空格的参数可引用；模板变量按单个参数展开。需要设置环境时使用 `env`。agentmux 管理输入、输出和续接参数，拒绝位置参数、交互/续接开关和冲突的协议格式。
 - Antigravity 独立注入 `--model` 和 `--effort`，两者可以分别为空。Cursor 把档位写进自动注入的模型 ID；固定模型 flag、手写模型占位符、`auto` 和已有 `effort=` 均保留原选择。Cursor 没有独立的 `--effort`。
 - 两者都把 `off` 和 `minimal` 映射为 `low`，其余档位同名。两者的默认 scout 模板留空 `model` 和 `effort`，使用本机 CLI 的默认设置。命令里的模型/档位占位符未设置时，整项 flag 会省略并报告 warning。
-- 已有 `config.yaml` 在升级时继续原样加载。需要新角色时从 [默认配置示例](../examples/config.yaml) 合并 `agy-scout` 或 `cursor-scout`。
+- Cursor 命令使用 `--model`；旧前缀的 `-m` 会转换为 `--model`。通过 Cursor CLI 登录，或从调用环境继承 `CURSOR_API_KEY`（旧版也可用 `GROK_BUILD_API_KEY`）。配置内的认证变量和命令里的 `--api-key`、`--header`、`-H` 会被拒绝。命令或配置中的自定义 endpoint 只接受无 userinfo、查询参数和 fragment 的 HTTP(S) URL。
+- 已有 `config.yaml` 在升级时继续原样加载。需要新角色时从 [默认配置示例](../examples/config.yaml) 合并 `agy-scout` 或 `cursor-scout`。旧实例注册表中的 Cursor 内联认证信息在读取时遮蔽并在下次保存时移除。旧 transport 的启动脚本、日志和进程元数据仍按原历史文件保存。
 
 ---
 

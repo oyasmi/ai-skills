@@ -385,7 +385,9 @@ agentmux wait repo-scout --timeout 2m --collect --json
 - 两者通过 stdin 接收任务。agentmux 为 Cursor 增加 `-p` 和 `--trust`，为两个 CLI 设置 `--output-format stream-json`。Antigravity 的 `-p/--print/--prompt` 消费一个参数，放进模板会阻断 stdin。显式续接、交互选项、位置参数和冲突的输出格式会在启动前报错。
 - Cursor 写入角色需要明确设置 `--force`（也支持 `-f` 或 `--yolo`），并使用允许写入的模式。Antigravity 的 CLI 权限规则、`--settings` 或 `--mode accept-edits` 决定写入权限；需要审查的动作可能在 headless 模式直接被拒绝。`--mode plan` 只提供规划行为，读写权限由 CLI 规则控制。
 - 检查 `data.turn_state` 和 `data.last_error` 判断任务结果。`ok: true` 表示 agentmux 成功完成了调用。失败或协议断流时仍可读到部分输出。会话 ID 不匹配时，原实例阻止下一次续接，应创建新实例并补充上下文。
-- `capture --json` 还可读取 `progress`、`execution`、`resume_available`、`usage_known` 和 `malformed_event_count`。Antigravity 返回结构化结果时提供 `structured_output`；拒绝的操作见 `execution.denied_actions`。完整事件用 `--raw` 或 `attach` 检查。
+- Cursor 认证使用 CLI 登录，或在调用 agentmux 的环境中设置 `CURSOR_API_KEY`。模板命令中的 `--api-key`、`-H` 和 `--header` 会被拒绝，配置中的 `env.CURSOR_API_KEY` 也会被拒绝。已有模板把 `-m` 写作模型参数时，agentmux 将它转换成 `--model`。
+- `capture --json` 可读取 `progress`、`resume_available`、`usage_known` 和 `usage_complete`。Cursor 的 `result.usage` 表示当前 prompt 的用量；没有终局用量时使用已报告的模型调用用量。`--scope session` 汇总本 transport 记录的轮次。若有轮次用量缺失，`usage_complete` 为 false。
+- 结构化 harness 的精简结果有可观察证据时带 `execution`，包括模型轮次、工具数、命令、目标路径和明确拒绝动作。Antigravity 返回结构化结果时提供 `structured_output`。完整事件用 `--raw` 或 `attach` 检查。
 
 字段和会话恢复规则见 [execjson transport](docs/execjson-transport-design.md#antigravity-与-cursor-stream-json)。
 

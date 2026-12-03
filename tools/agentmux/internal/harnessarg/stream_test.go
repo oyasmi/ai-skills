@@ -79,3 +79,44 @@ func TestStreamRejectsConflictingCommands(t *testing.T) {
 		})
 	}
 }
+
+func TestCursorRejectsCredentialArguments(t *testing.T) {
+	t.Parallel()
+	for _, command := range []string{
+		"cursor-agent --api-key dummy-review-secret",
+		"cursor-agent --api-key=dummy-review-secret",
+		"cursor-agent -H 'Authorization: Bearer dummy-review-secret'",
+		"cursor-agent --header='Authorization: Bearer dummy-review-secret'",
+		"cursor-agent --endpoint=https://user:dummy-review-secret@example.test",
+	} {
+		args, err := StreamArgs(command)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = ApplyStreamOptions(Cursor, args, "", "", func(s string) string { return s })
+		if err == nil || strings.Contains(err.Error(), "dummy-review-secret") {
+			t.Errorf("got %v, want an error without the credential", err)
+		}
+	}
+}
+
+func TestCursorNormalizesShortModelInTemplatesAndSavedCommands(t *testing.T) {
+	t.Parallel()
+	for _, prefix := range []string{"cursor-agent -m pinned", "cursor-agent -m=pinned"} {
+		raw, err := StreamArgs(prefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		args, _, err := ApplyStreamOptions(Cursor, raw, "override", "", func(s string) string { return s })
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, command := range []string{prefix, FormatStreamCommand(args)} {
+			got, err := StreamTurnCommand(Cursor, command, "")
+			if err != nil || strings.Contains(got, " -m") || strings.Contains(got, "override") ||
+				!(strings.Contains(got, " --model pinned ") || strings.Contains(got, " --model=pinned ")) {
+				t.Fatalf("command=%q err=%v", got, err)
+			}
+		}
+	}
+}

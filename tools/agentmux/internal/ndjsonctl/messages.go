@@ -12,13 +12,16 @@ type Event struct {
 	State   string
 	UUID    string
 
-	SessionID string
-	Result    string
-	IsError   bool
-	Usage     Usage
-	CostUSD   float64
-	Message   Message
-	Event     StreamEvent
+	SessionID         string
+	Result            string
+	IsError           bool
+	IsAPIError        bool
+	NumTurns          *int
+	PermissionDenials json.RawMessage
+	Usage             Usage
+	CostUSD           float64
+	Message           Message
+	Event             StreamEvent
 }
 
 type Usage struct {
@@ -29,6 +32,7 @@ type Usage struct {
 }
 
 type Message struct {
+	ID      string          `json:"id"`
 	Role    string          `json:"role"`
 	Content json.RawMessage `json:"content"`
 	Usage   Usage           `json:"usage"`

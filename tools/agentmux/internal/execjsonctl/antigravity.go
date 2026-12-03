@@ -1,11 +1,12 @@
 package execjsonctl
 
 import (
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/oyasmi/ai-skills/tools/agentmux/internal/capture"
 )
 
 func (p *streamParser) agyRecord(r streamRecord) NormalizedMessage {
@@ -53,7 +54,7 @@ func (p *streamParser) agyStep(step streamRecord) NormalizedMessage {
 		}
 	}
 	if subagents := field[[]streamRecord](field[streamRecord](step, "subagent_info"), "subagents"); len(subagents) > 0 && state == "ACTIVE" {
-		p.progress = preview(strings.TrimSpace("subagent " + firstString(subagents[0], "role", "type_name")))
+		p.addTool(key, "started", "subagent", subagents[0], capture.CommandFact{}, "role", "type_name")
 		return NormalizedMessage{Type: "tool_use", Tool: "subagent", ContentType: "started", Text: strings.TrimPrefix(p.progress, "subagent ")}
 	}
 	info := field[streamRecord](step, "tool_info")
@@ -80,7 +81,7 @@ func (p *streamParser) agyStep(step streamRecord) NormalizedMessage {
 			failed = &value
 		}
 		params := objectField(info, "parameters")
-		p.addTool(key, phase, name, params, streamCommand{Failed: failed}, "CommandLine", "command", "Path", "TargetFile", "SearchPath", "Directory", "file_path", "target_file", "path", "Query", "Pattern", "query", "pattern", "Url", "url", "Role", "Description", "toolSummary")
+		p.addTool(key, phase, name, params, capture.CommandFact{Failed: failed}, "CommandLine", "command", "Path", "TargetFile", "SearchPath", "Directory", "file_path", "target_file", "path", "Query", "Pattern", "query", "pattern", "Url", "url", "Role", "Description", "toolSummary")
 		return toolMessage(name, phase, params)
 	}
 	switch kind {
@@ -96,16 +97,9 @@ func (p *streamParser) agyStep(step streamRecord) NormalizedMessage {
 func (p *streamParser) agyResult(r streamRecord) NormalizedMessage {
 	p.resultText = field[string](r, "response")
 	p.structured = r["structured_output"]
-	p.execution.DeniedActions = nil
-	for _, action := range field[[]json.RawMessage](r, "denied_actions") {
-		var s string
-		if json.Unmarshal(action, &s) == nil && strings.TrimSpace(s) != "" {
-			p.execution.DeniedActions = append(p.execution.DeniedActions, preview(s))
-		}
-		if len(p.execution.DeniedActions) == maxExecutionPreviews {
-			break
-		}
-	}
+	p.resultTurns = field[int](r, "num_turns")
+	p.execution.ReadDenials(r["denied_actions"])
+	p.execution.ReadDenials(r["permission_denials"])
 	p.usage, p.usageKnown = agyUsage(r)
 	p.terminal, p.error = TurnCompleted, ""
 	status, reason := strings.TrimSpace(field[string](r, "status")), strings.TrimSpace(field[string](r, "finished_reason"))
@@ -196,4 +190,12 @@ func (p *streamParser) finishAgy() {
 			}
 		}
 	}
+	p.execution.ModelTurns = len(p.stepTexts)
+	if p.expected == "" && p.resultTurns > 0 {
+		p.execution.ModelTurns = p.resultTurns
+	}
+	if p.execution.ModelTurns == 0 && strings.TrimSpace(p.resultText) != "" {
+		p.execution.ModelTurns = 1
+	}
+	p.usageComplete = p.usageKnown && p.terminal == TurnCompleted
 }

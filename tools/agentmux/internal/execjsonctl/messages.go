@@ -25,6 +25,7 @@ type Event struct {
 type Usage struct {
 	InputTokens           int64 `json:"input_tokens"`
 	CachedInputTokens     int64 `json:"cached_input_tokens"`
+	CacheCreationTokens   int64 `json:"cache_creation_input_tokens,omitempty"`
 	OutputTokens          int64 `json:"output_tokens"`
 	ReasoningOutputTokens int64 `json:"reasoning_output_tokens"`
 }
@@ -64,6 +65,7 @@ func (u Usage) add(o Usage) Usage {
 	return Usage{
 		InputTokens:           u.InputTokens + o.InputTokens,
 		CachedInputTokens:     u.CachedInputTokens + o.CachedInputTokens,
+		CacheCreationTokens:   u.CacheCreationTokens + o.CacheCreationTokens,
 		OutputTokens:          u.OutputTokens + o.OutputTokens,
 		ReasoningOutputTokens: u.ReasoningOutputTokens + o.ReasoningOutputTokens,
 	}
@@ -77,7 +79,7 @@ func usageMap(u Usage) map[string]any {
 		"input_tokens":                u.InputTokens,
 		"output_tokens":               u.OutputTokens,
 		"cache_read_input_tokens":     u.CachedInputTokens,
-		"cache_creation_input_tokens": int64(0),
+		"cache_creation_input_tokens": u.CacheCreationTokens,
 		"reasoning_output_tokens":     u.ReasoningOutputTokens,
 		"total_cost_usd":              float64(0),
 	}

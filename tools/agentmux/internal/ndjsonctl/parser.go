@@ -58,17 +58,20 @@ func readEvents(path string, from int64, limit int) ([]Event, int64, error) {
 
 func parseEvent(offset, endOffset int64, line []byte) (Event, error) {
 	var base struct {
-		Type      string          `json:"type"`
-		Subtype   string          `json:"subtype"`
-		State     string          `json:"state"`
-		UUID      string          `json:"uuid"`
-		SessionID string          `json:"session_id"`
-		Result    string          `json:"result"`
-		IsError   bool            `json:"is_error"`
-		Usage     Usage           `json:"usage"`
-		CostUSD   float64         `json:"total_cost_usd"`
-		Message   Message         `json:"message"`
-		Event     json.RawMessage `json:"event"`
+		Type              string          `json:"type"`
+		Subtype           string          `json:"subtype"`
+		State             string          `json:"state"`
+		UUID              string          `json:"uuid"`
+		SessionID         string          `json:"session_id"`
+		Result            string          `json:"result"`
+		IsError           bool            `json:"is_error"`
+		IsAPIError        json.RawMessage `json:"is_api_error_message"`
+		NumTurns          json.RawMessage `json:"num_turns"`
+		PermissionDenials json.RawMessage `json:"permission_denials"`
+		Usage             Usage           `json:"usage"`
+		CostUSD           float64         `json:"total_cost_usd"`
+		Message           Message         `json:"message"`
+		Event             json.RawMessage `json:"event"`
 	}
 	if err := json.Unmarshal(line, &base); err != nil {
 		return Event{}, apperr.Wrap("ndjson_parse_error", err, "parse output line at offset %d", offset)
@@ -84,10 +87,14 @@ func parseEvent(offset, endOffset int64, line []byte) (Event, error) {
 		SessionID: base.SessionID,
 		Result:    base.Result,
 		IsError:   base.IsError,
-		Usage:     base.Usage,
-		CostUSD:   base.CostUSD,
-		Message:   base.Message,
+
+		PermissionDenials: base.PermissionDenials,
+		Usage:             base.Usage,
+		CostUSD:           base.CostUSD,
+		Message:           base.Message,
 	}
+	_ = json.Unmarshal(base.IsAPIError, &ev.IsAPIError)
+	_ = json.Unmarshal(base.NumTurns, &ev.NumTurns)
 	if len(base.Event) > 0 {
 		_ = json.Unmarshal(base.Event, &ev.Event)
 	}

@@ -1358,6 +1358,11 @@ func quote(v string) string {
 // configured and was not.
 func BuildCommand(resolved config.ResolvedTemplate, cwd, instanceName string) (string, []string, error) {
 	if harnessarg.IsStream(resolved.HarnessType) {
+		if resolved.HarnessType == harnessarg.Cursor {
+			if err := harnessarg.ValidateCursorEnv(resolved.Env); err != nil {
+				return "", nil, err
+			}
+		}
 		args, err := harnessarg.StreamArgs(resolved.Command)
 		if err != nil {
 			return "", nil, err

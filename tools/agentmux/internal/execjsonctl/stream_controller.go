@@ -48,31 +48,43 @@ func (c Controller) captureStream(inst instance.Instance, opts capture.Options) 
 	defer f.Close()
 
 	var latest streamOutcome
+	var execution capture.Execution
 	var usage Usage
-	var usageKnown bool
+	var selected, knownUsage, completeUsage int
 	var events, malformed int
 	var messages = []NormalizedMessage{}
 	next := from
 	last := lastTurn(&st)
-	for i, turn := range st.Turns {
+	turns := st.Turns
+	if opts.Since == "" && opts.Scope != capture.ScopeSession && last >= 0 {
+		turns = turns[last:]
+	}
+	for _, turn := range turns {
 		end := turn.EndOffset
 		if turn.State == TurnRunning {
 			end = size
 		}
-		if end < from || (end == from && (opts.Since != "" || i != last)) {
+		if opts.Since != "" && end <= from {
 			continue
 		}
 		out, err := streamTurn(f, turn, end, from, opts.Trace, inst.HarnessType)
 		if err != nil {
-			return capture.Snapshot{}, apperr.Wrap("execjson_parse_error", err, "read stream for turn %d", i)
+			return capture.Snapshot{}, apperr.Wrap("execjson_parse_error", err, "read stream for turn %d", turn.Index)
 		}
 		if opts.Since != "" && out.endOffset <= from {
 			continue
 		}
 		next = max(next, out.endOffset)
 		latest = out
+		execution.Merge(out.execution)
 		usage = usage.add(out.usage)
-		usageKnown = usageKnown || out.usageKnown
+		selected++
+		if out.usageKnown {
+			knownUsage++
+		}
+		if out.usageComplete {
+			completeUsage++
+		}
 		events += out.events
 		malformed += out.malformed
 		if !opts.Trace {
@@ -102,7 +114,8 @@ func (c Controller) captureStream(inst instance.Instance, opts capture.Options) 
 	extra := map[string]any{
 		"session_id": st.ThreadID, "resume_available": st.ResumeAvailable,
 		"turn_state": turnState, "turns": st.TotalTurns, "last_error": lastError,
-		"usage": usageMap(usage), "usage_known": usageKnown, "cost_known": false,
+		"usage": usageMap(usage), "usage_known": knownUsage > 0,
+		"usage_complete": selected > 0 && completeUsage == selected, "cost_known": false,
 		"raw_event_count": events, "malformed_event_count": malformed, "next_cursor": capture.FormatCursor(next),
 	}
 	if st.ResumeError != "" {
@@ -111,8 +124,8 @@ func (c Controller) captureStream(inst instance.Instance, opts capture.Options) 
 	if latest.progress != "" {
 		extra["progress"] = latest.progress
 	}
-	if latest.execution.ToolCalls > 0 || len(latest.execution.DeniedActions) > 0 {
-		extra["execution"] = latest.execution
+	if !execution.Empty() {
+		extra["execution"] = execution
 	}
 	if len(latest.structured) > 0 {
 		extra["structured_output"] = latest.structured
@@ -179,19 +192,12 @@ func (c Controller) finalizeStream(inst instance.Instance, st *State, i int, can
 	st.TotalInputTokens += out.usage.InputTokens
 	st.TotalOutputTokens += out.usage.OutputTokens
 	st.TotalCachedInputTokens += out.usage.CachedInputTokens
+	st.TotalCacheCreationTokens += out.usage.CacheCreationTokens
 	st.TotalReasoningOutputTokens += out.usage.ReasoningOutputTokens
 	st.LastReadOffset = t.EndOffset
 	if st.Status != statusExited {
 		st.Status = statusIdle
 	}
-}
-
-func streamTurnAlive(inst instance.Instance, t Turn) bool {
-	if readExitCode(exitCodePath(inst.TransportDir, t.Index)) != nil || !processAlive(t.PID) {
-		return false
-	}
-	start, zombie := procStart(t.PID)
-	return !zombie && (t.ProcessStart == "" || start == "" || t.ProcessStart == start)
 }
 
 // stopStream keeps the state lock across signal and settlement. A concurrent
@@ -201,7 +207,7 @@ func (c Controller) stopStream(ctx context.Context, inst instance.Instance, sig 
 	err := withStateLocked(statePath(inst), func(st *State) error {
 		if i := runningTurn(st); i >= 0 {
 			t := st.Turns[i]
-			alive := func() bool { return streamTurnAlive(inst, t) }
+			alive := func() bool { return streamGroupAlive(t) }
 			cancelled := alive()
 			if cancelled {
 				if err := signalGroup(t.PGID, sig); err != nil {
@@ -214,7 +220,7 @@ func (c Controller) stopStream(ctx context.Context, inst instance.Instance, sig 
 					}
 					waitUntilExit(ctx, alive, interruptGrace)
 					if alive() {
-						return apperr.New("execjson_process_error", "turn process still running after SIGKILL")
+						return apperr.New("execjson_process_error", "turn process group still running after SIGKILL")
 					}
 				}
 			}

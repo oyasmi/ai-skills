@@ -391,7 +391,7 @@ Notes:
   Use --raw (optionally with --history 0) for debugging; the untouched event stream is always kept in the instance output.jsonl.
   Every structured capture returns data.next_cursor; pass it back as --since to read only what arrived after it, which is how a long run is watched cheaply.
   --new does the same thing without a cursor to carry: the instance remembers where the last --new call left off and starts from there, so a plain "capture --new --json" in a loop is enough to watch a long run. The first --new call on an instance behaves like an ordinary capture.
-  For Antigravity and Cursor, capture exposes session_id, resume_available, usage_known, and the latest tool progress when present. Antigravity also exposes structured_output when the CLI returns it.
+  Structured capture includes execution facts when observed, even without --trace. For Antigravity and Cursor, usage_known means that at least one selected turn reported valid usage. usage_complete means all selected turns have complete accounting. Antigravity also exposes structured_output when the CLI returns it.
 
   --since and --new both override --scope, are not capped by the default message limit, and need a recorded event stream, so terminal harnesses reject them.
   capture is for reading output, not for waiting or querying status by itself.

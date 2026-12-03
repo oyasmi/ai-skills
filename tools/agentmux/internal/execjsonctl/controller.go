@@ -127,7 +127,12 @@ func (c Controller) SendPrompt(ctx context.Context, inst instance.Instance, text
 		return inst, apperr.New("execjson_state_error", "instance has no transport dir")
 	}
 	stream := harnessarg.IsStream(inst.HarnessType)
-	var pid, pgid int
+	if inst.HarnessType == harnessarg.Cursor {
+		if err := harnessarg.ValidateCursorEnv(inst.Env); err != nil {
+			return inst, err
+		}
+	}
+	var spawned Turn
 	var blocked error
 	err := withStateLocked(statePath(inst), func(st *State) error {
 		if i := runningTurn(st); i >= 0 {
@@ -151,12 +156,6 @@ func (c Controller) SendPrompt(ctx context.Context, inst instance.Instance, text
 			payload = "[SYSTEM]\n" + sp + "\n\n[USER]\n" + payload
 		}
 
-		turn := len(st.Turns)
-		if err := os.WriteFile(promptPath(inst.TransportDir, turn), []byte(payload+"\n"), 0o600); err != nil {
-			return apperr.Wrap("execjson_process_error", err, "write prompt")
-		}
-		_ = os.Remove(exitCodePath(inst.TransportDir, turn))
-
 		var command, resumeID string
 		var stderrOffset int64
 		if stream {
@@ -170,6 +169,11 @@ func (c Controller) SendPrompt(ctx context.Context, inst instance.Instance, text
 		} else {
 			command = buildTurnCommand(inst.Command, st.ThreadID)
 		}
+		turn := len(st.Turns)
+		if err := os.WriteFile(promptPath(inst.TransportDir, turn), []byte(payload+"\n"), 0o600); err != nil {
+			return apperr.Wrap("execjson_process_error", err, "write prompt")
+		}
+		_ = os.Remove(exitCodePath(inst.TransportDir, turn))
 		script := runScriptPath(inst.TransportDir, turn)
 		if err := writeRunScript(inst.TransportDir, script, command, turn); err != nil {
 			return err
@@ -177,17 +181,17 @@ func (c Controller) SendPrompt(ctx context.Context, inst instance.Instance, text
 
 		startOffset := fileSize(outputPath(inst))
 		var err error
-		pid, pgid, err = spawnTurn(script, inst.CWD, inst.Env)
+		spawned, err = spawnTurn(script, inst.CWD, inst.Env, stream)
 		if err != nil {
 			return err
 		}
 		now := nowUTC()
-		appendCommandLog(filepath.Join(inst.TransportDir, commandLogName), fmt.Sprintf("turn=%d pid=%d %s", turn, pid, command))
+		appendCommandLog(filepath.Join(inst.TransportDir, commandLogName), fmt.Sprintf("turn=%d pid=%d %s", turn, spawned.PID, command))
 		if err := saveProcessMeta(filepath.Join(inst.TransportDir, processFileName), processMeta{
 			Version:     1,
 			Turn:        turn,
-			PID:         pid,
-			PGID:        pgid,
+			PID:         spawned.PID,
+			PGID:        spawned.PGID,
 			StartedAt:   now,
 			CWD:         inst.CWD,
 			Command:     command,
@@ -195,21 +199,13 @@ func (c Controller) SendPrompt(ctx context.Context, inst instance.Instance, text
 		}); err != nil {
 			return err
 		}
-		var processStart string
-		if stream {
-			processStart, _ = procStart(pid)
-		}
-		st.Turns = append(st.Turns, Turn{
-			Index:        turn,
-			StartedAt:    now,
-			StartOffset:  startOffset,
-			PID:          pid,
-			PGID:         pgid,
-			State:        TurnRunning,
-			ResumeID:     resumeID,
-			StderrOffset: stderrOffset,
-			ProcessStart: processStart,
-		})
+		spawned.Index = turn
+		spawned.StartedAt = now
+		spawned.StartOffset = startOffset
+		spawned.State = TurnRunning
+		spawned.ResumeID = resumeID
+		spawned.StderrOffset = stderrOffset
+		st.Turns = append(st.Turns, spawned)
 		st.Status = statusBusy
 		return nil
 	})
@@ -217,9 +213,9 @@ func (c Controller) SendPrompt(ctx context.Context, inst instance.Instance, text
 		// spawnTurn creates a detached process. If any later persistence step
 		// fails, the state transaction is discarded and no turn can track that
 		// process, so roll it back before returning the error.
-		if pid > 0 {
-			_ = signalGroup(pgid, syscall.SIGKILL)
-			waitForExit(ctx, pid, interruptGrace)
+		if spawned.PID > 0 && (!stream || streamGroupAlive(spawned)) {
+			_ = signalGroup(spawned.PGID, syscall.SIGKILL)
+			waitUntilExit(ctx, func() bool { return turnAlive(inst, spawned) }, interruptGrace)
 		}
 		return inst, err
 	}
@@ -229,8 +225,8 @@ func (c Controller) SendPrompt(ctx context.Context, inst instance.Instance, text
 	}
 
 	now := nowUTC()
-	inst.ProcessID = pid
-	inst.ProcessGroupID = pgid
+	inst.ProcessID = spawned.PID
+	inst.ProcessGroupID = spawned.PGID
 	inst.FirstPromptSent = true
 	inst.Status = instance.StatusBusy
 	inst.LastActivityAt = now
@@ -310,7 +306,7 @@ func (c Controller) sync(inst instance.Instance, st *State) {
 
 func turnAlive(inst instance.Instance, t Turn) bool {
 	if harnessarg.IsStream(inst.HarnessType) {
-		return streamTurnAlive(inst, t)
+		return streamGroupAlive(t)
 	}
 	return processAlive(t.PID)
 }
@@ -414,9 +410,10 @@ func (c Controller) Capture(ctx context.Context, inst instance.Instance, opts ca
 		"raw_event_count": len(events),
 		"next_cursor":     capture.FormatCursor(next),
 	}
-	// The message trace is one entry per protocol event and easily dwarfs
-	// `content`, the answer an orchestrator actually needs; only build and
-	// attach it when the caller asked for event-level detail.
+	if execution := codexExecution(events); !execution.Empty() {
+		extra["execution"] = execution
+	}
+	// The message trace is one entry per protocol event and can dwarf content.
 	if opts.Trace {
 		msgs = trimMessages(msgs, opts.History)
 		if !opts.Raw {

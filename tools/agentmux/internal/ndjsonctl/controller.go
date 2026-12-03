@@ -274,6 +274,9 @@ func (c Controller) Capture(ctx context.Context, inst instance.Instance, opts ca
 		"last_error":        st.LastError,
 		"next_cursor":       capture.FormatCursor(next),
 	}
+	if execution := claudeExecution(events); !execution.Empty() {
+		extra["execution"] = execution
+	}
 	if opts.Trace {
 		msgs = trimMessages(msgs, opts.History)
 		if !opts.Raw {

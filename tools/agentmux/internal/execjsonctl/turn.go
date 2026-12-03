@@ -3,10 +3,8 @@ package execjsonctl
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"os"
 	"os/exec"
-	"strings"
 	"syscall"
 	"time"
 
@@ -47,21 +45,23 @@ func signalGroup(pgid int, sig syscall.Signal) error {
 // agentmux CLI invocation that created it, so it gets its own session and
 // process group; the group is also what halt/interrupt signal, because the npm
 // `codex` entrypoint is a node shim that forks the real binary.
-func spawnTurn(scriptPath, cwd string, env map[string]string) (pid, pgid int, err error) {
+func spawnTurn(scriptPath, cwd string, env map[string]string, stream bool) (Turn, error) {
 	cmd := exec.Command("/bin/sh", scriptPath)
 	cmd.Dir = cwd
 	cmd.Env = envList(env)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
-		return 0, 0, apperr.Wrap("execjson_process_error", err, "start execjson turn")
+		return Turn{}, apperr.Wrap("execjson_process_error", err, "start execjson turn")
+	}
+	// Setsid makes the launcher both the session and process group leader.
+	pid := cmd.Process.Pid
+	turn := Turn{PID: pid, PGID: pid}
+	if stream {
+		// Read identity before Wait can reap a short-lived leader.
+		turn.ProcessStart = readProcEntry(pid).start
 	}
 	go func() { _ = cmd.Wait() }()
-	pid = cmd.Process.Pid
-	pgid, _ = syscall.Getpgid(pid)
-	if pgid <= 0 {
-		pgid = pid
-	}
-	return pid, pgid, nil
+	return turn, nil
 }
 
 func saveProcessMeta(path string, meta processMeta) error {
@@ -82,24 +82,6 @@ func appendCommandLog(path, line string) {
 	}
 	defer f.Close()
 	_, _ = f.WriteString(time.Now().UTC().Format(time.RFC3339) + " " + line + "\n")
-}
-
-// procStart detects a zombie or a recycled PID on systems with Linux procfs.
-// On other systems the exit marker and signal-0 liveness are sufficient.
-func procStart(pid int) (string, bool) {
-	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-	if err != nil {
-		return "", false
-	}
-	end := strings.LastIndexByte(string(b), ')')
-	if end < 0 {
-		return "", false
-	}
-	fields := strings.Fields(string(b[end+1:]))
-	if len(fields) <= 19 {
-		return "", false
-	}
-	return fields[19], fields[0] == "Z" || fields[0] == "X"
 }
 
 // waitForExit blocks until the pid disappears or the deadline passes.

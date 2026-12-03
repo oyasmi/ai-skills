@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/oyasmi/ai-skills/tools/agentmux/internal/apperr"
+	"github.com/oyasmi/ai-skills/tools/agentmux/internal/harnessarg"
 )
 
 type Status string
@@ -92,6 +93,12 @@ func loadUnlocked(path string) (Registry, error) {
 	}
 	if r.Instances == nil {
 		r.Instances = map[string]Instance{}
+	}
+	for name, inst := range r.Instances {
+		if inst.HarnessType == harnessarg.Cursor {
+			inst.Command = harnessarg.RedactStoredCursorAuth(inst.Command, inst.Env)
+			r.Instances[name] = inst
+		}
 	}
 	return r, nil
 }

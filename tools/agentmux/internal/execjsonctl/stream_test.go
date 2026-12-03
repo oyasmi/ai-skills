@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -173,5 +174,99 @@ while :; do sleep 0.05; done
 	snap, err := c.Capture(ctx, inst, capture.Options{Scope: capture.ScopeCurrent})
 	if err != nil || snap.Extra["turn_state"] != string(TurnCancelled) || snap.Extra["last_error"] != "interrupted" {
 		t.Fatalf("capture: extra=%v err=%v", snap.Extra, err)
+	}
+}
+
+func TestCursorStreamAccumulatesDeltasAndUsesTurnUsage(t *testing.T) {
+	t.Parallel()
+	frames := `{"type":"assistant","timestamp_ms":1,"message":{"content":[{"type":"text","text":"Part"}]}}
+{"type":"assistant","timestamp_ms":2,"message":{"content":[{"type":"text","text":" one."}]}}
+{"type":"assistant","model_call_id":"call-1","timestamp_ms":3,"message":{"content":[{"type":"text","text":"Part one."}]}}
+{"type":"usage","subtype":"model_call","model_call_id":"call-1","usage":{"inputTokens":10,"outputTokens":2,"cacheReadTokens":7,"cacheWriteTokens":1}}
+{"type":"usage","subtype":"model_call","model_call_id":"call-1","usage":{"inputTokens":10,"outputTokens":2,"cacheReadTokens":7,"cacheWriteTokens":1}}
+{"type":"assistant","timestamp_ms":4,"message":{"content":[{"type":"text","text":" Part"}]}}
+{"type":"assistant","timestamp_ms":5,"message":{"content":[{"type":"text","text":" two."}]}}`
+	partial := parseTestStream(t, frames, harnessarg.Cursor, "", false)
+	if partial.content != "Part one. Part two." || !partial.usageKnown || partial.usage.InputTokens != 10 || partial.usage.OutputTokens != 2 {
+		t.Fatalf("partial=%+v", partial)
+	}
+	finished := parseTestStream(t, frames+"\n"+`{"type":"assistant","message":{"content":[{"type":"text","text":"Final answer"}]}}
+{"type":"result","subtype":"success","result":"Part one. Final answer","usage":{"inputTokens":12,"outputTokens":5,"cacheReadTokens":8,"cacheWriteTokens":3,"reasoningTokens":1}}`, harnessarg.Cursor, "", false)
+	if finished.content != "Final answer" || !finished.usageKnown || finished.usage.InputTokens != 12 || finished.usage.OutputTokens != 5 {
+		t.Fatalf("finished=%+v", finished)
+	}
+}
+
+func TestStreamTurnWaitsForChildAfterLauncherExits(t *testing.T) {
+	t.Run("natural result after launcher exits", func(t *testing.T) { testStreamChildAfterLauncher(t, false) })
+	t.Run("halt escalates against remaining group", func(t *testing.T) { testStreamChildAfterLauncher(t, true) })
+}
+
+func testStreamChildAfterLauncher(t *testing.T, halt bool) {
+	t.Helper()
+	dir := t.TempDir()
+	cmd := filepath.Join(dir, "cursor-agent")
+	body := `#!/bin/sh
+(
+  trap '' TERM
+  touch child-ready
+  while [ ! -e allow-child-exit ]; do sleep 0.01; done
+  printf '%s\n' '{"type":"result","subtype":"success","result":"late output"}'
+) &
+while [ ! -e child-ready ]; do sleep 0.01; done
+exit 0
+`
+	if err := os.WriteFile(cmd, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	c := Controller{StateDir: dir, PollMS: 5}
+	inst, err := c.Start(ctx, instance.Instance{Name: "worker", SessionID: "i_test", HarnessType: harnessarg.Cursor, CWD: dir}, shellQuote(cmd), "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	busy, err := c.SendPrompt(ctx, inst, "start")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.WriteFile(filepath.Join(dir, "allow-child-exit"), nil, 0o600)
+		_ = signalGroup(busy.ProcessGroupID, syscall.SIGKILL)
+	})
+	deadline := time.Now().Add(3 * time.Second)
+	for readExitCode(exitCodePath(busy.TransportDir, 0)) == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("launcher did not exit")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	next, err := c.Reconcile(ctx, busy)
+	if err != nil || next.Status != instance.StatusBusy || next.ProcessGroupID != busy.ProcessGroupID {
+		t.Fatalf("launcher exited while child still runs: inst=%+v err=%v", next, err)
+	}
+	if !halt {
+		if err := os.WriteFile(filepath.Join(dir, "allow-child-exit"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		next = waitIdle(t, c, next)
+		snap, err := c.Capture(ctx, next, capture.Options{Scope: capture.ScopeCurrent})
+		if err != nil || snap.Extra["turn_state"] != string(TurnCompleted) || snap.Content != "late output" {
+			t.Fatalf("late group result was lost: %+v error=%v", snap, err)
+		}
+		return
+	}
+	beforeHalt := time.Now()
+	if err := c.Halt(ctx, next, false, 80*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(beforeHalt) < 80*time.Millisecond || streamGroupAlive(Turn{PID: busy.ProcessID, PGID: busy.ProcessGroupID}) {
+		t.Fatal("halt returned before waiting for and killing the remaining group")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "allow-child-exit"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := c.Capture(ctx, next, capture.Options{Scope: capture.ScopeCurrent})
+	if err != nil || snap.Extra["turn_state"] != string(TurnCancelled) || snap.Content != "" {
+		t.Fatalf("capture after stopping group: %+v error=%v", snap, err)
 	}
 }

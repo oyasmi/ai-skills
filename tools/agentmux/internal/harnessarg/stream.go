@@ -105,6 +105,14 @@ func ApplyStreamOptions(harness string, args []string, model, effort string, exp
 	for i := 1; i < len(args); i++ {
 		raw := args[i]
 		flag, value, inline := strings.Cut(raw, "=")
+		if harness == Cursor {
+			if cursorAuthFlag(flag) {
+				return nil, nil, apperr.New("config_invalid", "cursor-cli: inline API keys and headers are not supported; use Cursor CLI login or set CURSOR_API_KEY in the calling environment")
+			}
+			if flag == "-m" {
+				flag = "--model"
+			}
+		}
 		kind := streamOption(harness, flag)
 		invalid := func(reason string) ([]string, []string, error) {
 			return nil, nil, apperr.New("config_invalid", fmt.Sprintf("%s command option %q: %s", harness, flag, reason))
@@ -113,7 +121,7 @@ func ApplyStreamOptions(harness string, args []string, model, effort string, exp
 			return invalid("agentmux manages print mode, stdout protocol and session selection")
 		}
 		if kind == optionUnknown {
-			return invalid("unsupported flag or positional argument; agentmux supplies prompts over stdin")
+			return nil, nil, apperr.New("config_invalid", fmt.Sprintf("%s command argument %d is an unsupported flag or positional argument; agentmux supplies prompts over stdin", harness, i))
 		}
 		withValue := inline
 		if kind == optionValue && !inline {
@@ -155,10 +163,12 @@ func ApplyStreamOptions(harness string, args []string, model, effort string, exp
 			out = append(out, flag)
 		}
 	}
-	_, explicitModel := seen["--model"]
-	if _, short := seen["-m"]; short {
-		explicitModel = true
+	if harness == Cursor {
+		if err := validateCursorArgs(out); err != nil {
+			return nil, nil, err
+		}
 	}
+	_, explicitModel := seen["--model"]
 	appendModel := model != "" && !explicitModel && !manualModel
 	if harness == Cursor && mapped != "" && !manualEffort {
 		if appendModel {
@@ -237,7 +247,7 @@ func streamOption(harness, flag string) optionKind {
 		switch flag {
 		case "-p", "--print", "--trust", "--stream-partial-output", "-f", "--force", "--yolo", "--plan", "--auto-review", "--approve-mcps", "--skip-worktree-setup":
 			return optionBool
-		case "--api-key", "-H", "--header", "-e", "--endpoint", "-m", "--sandbox", "--workspace", "--plugin-dir", "--worktree-base":
+		case "-e", "--endpoint", "--sandbox", "--workspace", "--plugin-dir", "--worktree-base":
 			return optionValue
 		case "-w", "--worktree":
 			return optionOptional
@@ -269,9 +279,30 @@ func permissionWarnings(harness string, seen map[string]string) []string {
 
 // StreamTurnCommand appends only the protocol options the prefix lacks.
 func StreamTurnCommand(harness, command, sessionID string) (string, error) {
+	if harness == Cursor && command == redactedCursorCommand {
+		return "", apperr.New("config_invalid", "cursor-cli: legacy command contained inline credentials; update its template, halt this instance and summon it again")
+	}
 	args, err := StreamArgs(command)
 	if err != nil {
 		return "", err
+	}
+	if harness == Cursor {
+		for i := 1; i < len(args); i++ {
+			flag, value, inline := strings.Cut(args[i], "=")
+			if flag == "-m" {
+				flag = "--model"
+				args[i] = flag
+				if inline {
+					args[i] += "=" + value
+				}
+			}
+			if !inline && streamOption(Cursor, flag) == optionValue && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				i++
+			}
+		}
+		if err := validateCursorArgs(args); err != nil {
+			return "", err
+		}
 	}
 	seen := map[string]bool{}
 	for i := 1; i < len(args); i++ {

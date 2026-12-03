@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/oyasmi/ai-skills/tools/agentmux/internal/capture"
 	"github.com/oyasmi/ai-skills/tools/agentmux/internal/harnessarg"
 )
 
@@ -43,43 +44,34 @@ func objectField(record streamRecord, key string) streamRecord {
 }
 
 type streamOutcome struct {
-	terminal    TurnState
-	error       string
-	content     string
-	sessionID   string
-	resumeIssue string
-	usage       Usage
-	usageKnown  bool
-	structured  json.RawMessage
-	progress    string
-	execution   streamExecution
-	endOffset   int64
-	events      int
-	malformed   int
-	messages    []NormalizedMessage
+	terminal      TurnState
+	error         string
+	content       string
+	sessionID     string
+	resumeIssue   string
+	usage         Usage
+	usageKnown    bool
+	usageComplete bool
+	structured    json.RawMessage
+	progress      string
+	execution     capture.Execution
+	endOffset     int64
+	events        int
+	malformed     int
+	messages      []NormalizedMessage
 }
-
-type streamExecution struct {
-	ToolCalls     int             `json:"tool_calls"`
-	Commands      []streamCommand `json:"commands,omitempty"`
-	FilesTargeted []string        `json:"files_targeted,omitempty"`
-	DeniedActions []string        `json:"denied_actions,omitempty"`
-}
-
-type streamCommand struct {
-	Command  string `json:"command"`
-	ExitCode *int   `json:"exit_code,omitempty"`
-	Failed   *bool  `json:"failed,omitempty"`
-}
-
-const maxExecutionPreviews = 12
 
 type streamParser struct {
 	streamOutcome
 	cursor         bool
 	expected       string
 	completeText   string
-	partialText    string
+	cursorDeltas   strings.Builder
+	cursorBuffered strings.Builder
+	cursorCalls    map[string]Usage
+	cursorModelIDs map[string]bool
+	cursorMessages int
+	resultTurns    int
 	resultText     string
 	firstOtherID   string
 	matchedSession bool
@@ -165,14 +157,7 @@ func (p *streamParser) finish() {
 	if !p.cursor {
 		p.finishAgy()
 	} else {
-		switch {
-		case p.completeText != "":
-			p.content = p.completeText
-		case strings.TrimSpace(p.resultText) != "":
-			p.content = p.resultText
-		case p.terminal == "":
-			p.content = p.partialText
-		}
+		p.finishCursor()
 	}
 	if p.firstOtherID != "" {
 		p.resumeIssue = fmt.Sprintf("session mismatch: expected %q but CLI reported %q", p.expected, p.firstOtherID)
@@ -187,7 +172,7 @@ func (p *streamParser) finish() {
 	}
 }
 
-func (p *streamParser) addTool(key, phase, name string, args streamRecord, status streamCommand, paths ...string) {
+func (p *streamParser) addTool(key, phase, name string, args streamRecord, status capture.CommandFact, paths ...string) {
 	if key != "" && !p.toolSteps[key] {
 		p.toolSteps[key] = true
 		p.execution.ToolCalls++
@@ -208,28 +193,18 @@ func (p *streamParser) addTool(key, phase, name string, args streamRecord, statu
 			if status.Failed != nil && (existing.Failed == nil || !*existing.Failed) {
 				existing.Failed = status.Failed
 			}
-		} else if command != "" && len(p.execution.Commands) < maxExecutionPreviews {
+		} else if command != "" && len(p.execution.Commands) < capture.ExecutionPreviewLimit {
 			status.Command = command
 			p.commands[key] = len(p.execution.Commands)
 			p.execution.Commands = append(p.execution.Commands, status)
 		}
-	case "edit", "write", "edit_file", "write_file", "search_replace", "str_replace", "apply_patch", "replace_file_content", "multi_replace_file_content", "write_to_file":
-		path := strings.TrimSpace(firstString(args, "Path", "TargetFile", "path", "file_path", "target_file"))
-		if path == "" || len(p.execution.FilesTargeted) >= maxExecutionPreviews {
-			return
-		}
-		for _, existing := range p.execution.FilesTargeted {
-			if existing == path {
-				return
-			}
-		}
-		p.execution.FilesTargeted = append(p.execution.FilesTargeted, path)
+	case "edit", "write", "edit_file", "write_file", "search_replace", "searchreplace", "str_replace", "apply_patch", "applypatch", "replace_file_content", "multi_replace_file_content", "write_to_file", "delete", "move":
+		p.execution.AddPath(firstString(args, "Path", "TargetFile", "path", "file_path", "target_file"))
 	}
 }
 
 func preview(s string) string {
-	line, _, _ := strings.Cut(s, "\n")
-	return truncate(strings.Join(strings.Fields(line), " "), 80)
+	return capture.ExecutionPreview(s)
 }
 
 func streamError(r streamRecord) string {

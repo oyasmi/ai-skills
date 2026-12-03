@@ -201,3 +201,146 @@ func streamCLI(t *testing.T, harness, flags, body string) (string, func(int, ...
 		return streamCLIResponse{response.Status, response.Data, response.ErrorCode}
 	}
 }
+
+func TestCursorCLIAuthNeverEntersArtifacts(t *testing.T) {
+	const key = "agentmux-test-auth-canary"
+	dir, call := streamCLI(t, "cursor-cli", "--mode ask", `
+test -n "${CURSOR_API_KEY:-}" || exit 43
+printf '%s\n' "$@" > argv
+cat >/dev/null
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"auth-test"}'
+printf '%s\n' '{"type":"result","subtype":"success","result":"authenticated via env"}'
+`)
+	t.Setenv("CURSOR_API_KEY", key)
+	for _, command := range []string{
+		"cursor-agent --api-key " + key,
+		"cursor-agent -H 'Authorization: Bearer " + key + "'",
+	} {
+		var stdout, stderr bytes.Buffer
+		code := Run(context.Background(), []string{"summon", "--template", "worker", "--name", "unsafe", "--command", command, "--json"}, &stdout, &stderr)
+		if code != 1 || strings.Contains(stdout.String()+stderr.String(), key) || !strings.Contains(stdout.String(), "config_invalid") {
+			t.Fatalf("inline auth validation code=%d payload leaked=%v", code, strings.Contains(stdout.String()+stderr.String(), key))
+		}
+	}
+	result := call(0, "run", "--keep", "--name", "auth", "--template", "worker", "--prompt", "probe", "--timeout", "3s")
+	if result.data["content"] != "authenticated via env" || result.data["turn_state"] != "completed" {
+		t.Fatalf("env auth failed: %v", result.data)
+	}
+	// Seed a registry from the previous release, including a secret-bearing
+	// command in an already stopped instance.
+	stateDir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "agentmux")
+	registry := filepath.Join(stateDir, "instances.json")
+	data, err := os.ReadFile(registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reg struct {
+		Instances map[string]json.RawMessage `json:"instances"`
+	}
+	if err := json.Unmarshal(data, &reg); err != nil {
+		t.Fatal(err)
+	}
+	row, err := json.Marshal(map[string]any{
+		"name": "legacy", "harness_type": "cursor-cli", "status": "exited",
+		"command": "cursor-agent --api-key=" + key, "env": map[string]string{"GROK_BUILD_API_KEY": key},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg.Instances["legacy"] = row
+	data, err = json.Marshal(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(registry, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := Run(context.Background(), []string{"inspect", "legacy", "--json"}, &stdout, &stderr); code != 0 ||
+		strings.Contains(stdout.String()+stderr.String(), key) || !strings.Contains(stdout.String(), "command redacted") {
+		t.Fatalf("legacy inspect code=%d, expected redacted command", code)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(context.Background(), []string{"logs", "auth"}, &stdout, &stderr); code != 0 ||
+		strings.Contains(stdout.String()+stderr.String(), key) || !strings.Contains(stdout.String(), "authenticated via env") {
+		t.Fatalf("logs code=%d, expected readable credential-free output", code)
+	}
+	inspected := call(0, "inspect", "auth")
+	transport := inspected.data["transport_dir"].(string)
+	for _, path := range []string{
+		registry, filepath.Join(transport, "state.json"), filepath.Join(transport, "process.json"),
+		filepath.Join(transport, "command.log"), filepath.Join(transport, "turns", "000.run.sh"),
+		filepath.Join(transport, "output.jsonl"), filepath.Join(transport, "stderr.log"), filepath.Join(dir, "argv"),
+	} {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(b, []byte(key)) {
+			t.Errorf("credential persisted to %s", filepath.Base(path))
+		}
+	}
+}
+
+func TestStreamExecutionAndUsageInDefaultJSON(t *testing.T) {
+	_, call := streamCLI(t, "cursor-cli", "--mode ask", `
+input=$(cat)
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"digest-test"}'
+case "$input" in
+  *FIRST*)
+    printf '%s\n' '{"type":"tool_call","subtype":"started","call_id":"shell-1","model_call_id":"model-1","tool_call":{"shellToolCall":{"args":{"command":"go test ./..."}}}}'
+    printf '%s\n' '{"type":"tool_call","subtype":"completed","call_id":"shell-1","tool_call":{"shellToolCall":{"result":{"success":{"exitCode":0}}}}}'
+    printf '%s\n' '{"type":"usage","subtype":"model_call","model_call_id":"model-1","usage":{"inputTokens":2,"outputTokens":1,"cacheReadTokens":12,"cacheWriteTokens":1}}'
+    printf '%s\n' '{"type":"result","subtype":"success","result":"first","usage":{"inputTokens":5,"outputTokens":3,"cacheReadTokens":50,"cacheWriteTokens":4}}'
+    ;;
+  *SECOND*)
+    printf '%s\n' '{"type":"tool_call","subtype":"started","call_id":"edit","model_call_id":"model-2","tool_call":{"writeToolCall":{"args":{"path":"task.txt","fileText":"elide file body"}}}}'
+    printf '%s\n' '{"type":"tool_call","subtype":"completed","call_id":"edit","tool_call":{"writeToolCall":{"args":{"path":"task.txt"},"result":{"rejected":{"reason":"Permission denied"}}}}}'
+    printf '%s\n' '{"type":"result","subtype":"success","result":"second","permission_denials":[{"tool_name":"Write","tool_input":{"file_path":"other.txt","content":"elide denied file body"}}],"usage":{"inputTokens":7,"outputTokens":4,"cacheReadTokens":16,"cacheWriteTokens":2}}'
+    ;;
+  *UNKNOWN*)
+    printf '%s\n' '{"type":"result","subtype":"success","result":"third","usage":{"inputTokens":"7","outputTokens":1}}'
+    ;;
+esac
+`)
+	first := call(0, "run", "--template", "worker", "--name", "digest", "--keep", "--prompt", "FIRST", "--timeout", "3s")
+	assertDefaultExecution(t, first, 1, 1, 5, true)
+	commands := first.data["execution"].(map[string]any)["commands"].([]any)
+	command := commands[0].(map[string]any)
+	if command["command"] != "go test ./..." || command["exit_code"] != float64(0) || command["failed"] != false ||
+		first.data["usage"].(map[string]any)["cache_creation_input_tokens"] != float64(4) {
+		t.Fatalf("unexpected command or usage: %v", first.data)
+	}
+	call(0, "prompt", "digest", "--text", "SECOND")
+	second := call(0, "wait", "digest", "--timeout", "3s", "--collect")
+	assertDefaultExecution(t, second, 1, 1, 7, true)
+	execution := second.data["execution"].(map[string]any)
+	if fmt.Sprint(execution["files_targeted"]) != "[task.txt]" || fmt.Sprint(execution["denied_actions"]) != "[write task.txt Write other.txt]" {
+		t.Fatalf("second execution=%v", execution)
+	}
+	session := call(0, "capture", "digest", "--scope", "session")
+	assertDefaultExecution(t, session, 2, 2, 12, true)
+	if session.data["usage"].(map[string]any)["cache_read_input_tokens"] != float64(66) {
+		t.Fatalf("session usage=%v", session.data["usage"])
+	}
+	call(0, "prompt", "digest", "--text", "UNKNOWN")
+	last := call(0, "wait", "digest", "--timeout", "3s", "--collect")
+	if last.data["usage_known"] != false || last.data["usage_complete"] != false {
+		t.Fatalf("malformed usage reported as known: %v", last.data)
+	}
+	session = call(0, "capture", "digest", "--scope", "session")
+	assertDefaultExecution(t, session, 3, 2, 12, false)
+}
+
+func assertDefaultExecution(t *testing.T, result streamCLIResponse, modelTurns, toolCalls, input int, complete bool) {
+	t.Helper()
+	execution, ok := result.data["execution"].(map[string]any)
+	if !ok || result.data["messages"] != nil || execution["model_turns"] != float64(modelTurns) || execution["tool_calls"] != float64(toolCalls) {
+		t.Fatalf("expected default execution summary, got %v", result.data)
+	}
+	usage := result.data["usage"].(map[string]any)
+	if usage["input_tokens"] != float64(input) || result.data["usage_known"] != true || result.data["usage_complete"] != complete {
+		t.Fatalf("unexpected usage: %v", result.data)
+	}
+}

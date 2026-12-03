@@ -645,7 +645,11 @@ JSON 示例：
 
 ---
 
-Antigravity 与 Cursor 的 `capture --json` 还提供 `session_id`（外部 CLI 会话 ID）、`resume_available`、`turn_state`、`last_error`、`usage_known`、`cost_known` 和 `malformed_event_count`。客户端退出后可读到 `exit_code`；有工具事件时可读到 `progress` 与 `execution`。Antigravity 的 JSON Schema 输出作为 `structured_output` 返回。相同的结果字段可通过同步 `run --json` 或 `wait --collect --json` 读取。调用成功的 `ok: true` 需和 `turn_state` 一起判断。
+Antigravity 与 Cursor 的 `capture --json` 还提供 `session_id`（外部 CLI 会话 ID）、`resume_available`、`turn_state`、`last_error`、`usage_known`、`usage_complete`、`cost_known` 和 `malformed_event_count`。客户端退出后可读到 `exit_code`；有工具事件时可读到 `progress`。Antigravity 的 JSON Schema 输出作为 `structured_output` 返回。相同的结果字段可通过同步 `run --json` 或 `wait --collect --json` 读取。调用成功的 `ok: true` 需和 `turn_state` 一起判断。
+
+`execution` 为结构化 harness 的精简结果字段，含可观察的 `model_turns`、`tool_calls`、`commands`、`files_targeted` 和 `denied_actions`。它随普通 `capture --json`、同步 `run --json` 或完成后的 `wait --collect --json` 返回，有证据才填充，并按读取范围汇总。命令状态和拒绝动作以 CLI 事件为准，文件路径描述工具目标。
+
+Antigravity/Cursor 的用量按所选轮次累加已报告的数据。`usage_known` 表示至少一轮有有效用量，`usage_complete` 表示范围内所有轮次都有完整用量。Cursor 的每轮 `result.usage` 优先于按调用 ID 去重的模型用量。游标读取可能重复包含同一轮的统计，做会话合计时使用 `--scope session`。
 
 ## 4.7 `wait`
 

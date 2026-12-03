@@ -55,6 +55,7 @@ type State struct {
 	TotalInputTokens           int64 `json:"total_input_tokens"`
 	TotalOutputTokens          int64 `json:"total_output_tokens"`
 	TotalCachedInputTokens     int64 `json:"total_cached_input_tokens"`
+	TotalCacheCreationTokens   int64 `json:"total_cache_creation_tokens,omitempty"`
 	TotalReasoningOutputTokens int64 `json:"total_reasoning_output_tokens"`
 
 	LastError string `json:"last_error,omitempty"`
